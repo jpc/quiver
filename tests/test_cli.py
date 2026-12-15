@@ -180,6 +180,44 @@ def test_one_file_system(bvm):
         assert (n_all, n_one) == (1, 0)
 
 
+@pytest.mark.parametrize("debug", [False, True])
+def test_ctrl_c(bvm, tmp_path, debug):
+    """SIGINT to the planner alone (not the process group), parked on a silent executor: it must
+    notice anyway, and stop the executor itself."""
+    import signal
+    fake = tmp_path / "bvm"                               # an executor that never answers
+    fake.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 60\n"); fake.chmod(0o755)
+    env = {**os.environ, "PYTHONPATH": _REPO, "QUIVER_BVM": str(fake), "QUIVER_ALLOW_STALE": "1"}
+    env.pop("QUIVER_DEBUG", None)
+    if debug:
+        env["QUIVER_DEBUG"] = "1"
+    for cmd in ("du", "dust"):
+        pidf = tmp_path / "pid"; pidf.unlink(missing_ok=True)
+        p = subprocess.Popen([sys.executable, "-m", "quiver.cli", cmd, str(tmp_path)], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        end = time.time() + 60
+        while not (pidf.exists() and pidf.read_text().strip()) and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(0.5)                                   # let the planner settle into its wait
+        p.send_signal(signal.SIGINT)
+        _, err = p.communicate(timeout=20)
+        assert p.returncode == -signal.SIGINT             # died of it, so shell loops stop too
+        if debug:
+            assert err.startswith("quiver: interrupted\n")
+            assert "most recent call first" in err and "blocks.py" in err
+        else:
+            assert err == "quiver: interrupted\n"
+        pid = int(pidf.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("executor survived Ctrl-C")
+
+
 def test_progress_tty():
     import types
     from quiver.progress import Progress

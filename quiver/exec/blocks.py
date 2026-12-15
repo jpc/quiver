@@ -23,6 +23,8 @@ import os, io, struct, hashlib, threading, queue, time
 import polars as pl
 import zstandard as zstd
 
+from ..interrupt import CHILDREN
+
 FS, MEM, NOCK = "fs", "mem", "nock"
 STAT_COLS = ["path", "size", "mode", "mtime_ns", "uid", "gid",
              "frame", "in_off", "coff", "clen", "digest", "link"]   # frame -1=dir, -2=symlink(->link)
@@ -71,8 +73,10 @@ def scan_fs(root, chunk_rows=50000, bvm_exe=None, workers=32, progress=None, xde
                         frame=pl.lit(0, pl.Int64), in_off=pl.lit(0, pl.Int64),
                         coff=pl.lit(-1, pl.Int64), clen=pl.lit(-1, pl.Int64),
                         digest=pl.lit(-1, pl.Int64), link="link")
-    finally:
-        sess.finish()
+    except BaseException:                                # abandoned (Ctrl-C, consumer gone):
+        sess.p.kill()                                    # don't sit through the rest of the walk
+        raise
+    sess.finish()
 
 
 def default_bvm():
@@ -713,6 +717,7 @@ class _Bvm:
         else:
             argv = list(launch or []) + [bvm_exe, str(nworkers), str(budget_mb)]
             self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            CHILDREN.add(self.p)                         # Ctrl-C terminates these
         self.errors = []                                 # (path, -errno) per-op failures from bvm
         self._sock_sinks = set()                         # sinks whose receiver reassembles BY NAME
         self.strict = True                               # False: finish() reports, doesn't raise

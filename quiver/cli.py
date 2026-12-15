@@ -15,12 +15,15 @@ by a Python planner (blocks.py). Verbs:
     rm PATH                  parallel delete
     cp SRC DST               parallel recursive copy (mode+mtime preserved)
     serve ARCHIVE            browse a nock over HTTP
+
+Ctrl-C stops quietly; set QUIVER_DEBUG=1 to see where every thread was.
 """
 import argparse
 import os
 import sys
 
-import polars as pl
+from . import interrupt                 # polars & co. load inside _main: they take a while, and
+                                        # Ctrl-C has to be handled by then
 
 
 def _spec(s):
@@ -58,8 +61,18 @@ def _du(path, cmd="du", xdev=False):
 
 
 def main(argv=None):
+    interrupt.install()
+    try:
+        return _main(argv)
+    finally:
+        interrupt.uninstall()
+
+
+def _main(argv=None):
+    import polars as pl
     from .exec import blocks
-    p = argparse.ArgumentParser(prog="quiver", description="BLOCKS archive/sync engine")
+    p = argparse.ArgumentParser(prog="quiver", description="BLOCKS archive/sync engine",
+                                epilog="QUIVER_DEBUG=1: show thread tracebacks on Ctrl-C")
     p.add_argument("-j", "--workers", type=int, default=16)
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -313,6 +326,7 @@ def main(argv=None):
         print(f"{blocks.cp(args.src, args.dst, j):,} copied -> {args.dst}")
     elif args.cmd == "serve":
         from .nock import zserve
+        interrupt.uninstall()                               # Ctrl-C is how a server is stopped
         zserve.main([args.archive, "--port", str(args.port)])
 
 
