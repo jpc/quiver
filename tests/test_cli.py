@@ -147,7 +147,7 @@ def test_dust_links_and_names(bvm, tmp_path):
     assert _q("dust", "-w", "20", root)                   # too narrow for bars: still a tree
 
 
-def test_dust_unreadable(bvm, tmp_path):
+def test_du_dust_unreadable(bvm, tmp_path):
     if os.geteuid() == 0:
         pytest.skip("root can read everything")
     root = str(tmp_path / "t"); os.makedirs(root + "/locked")
@@ -155,7 +155,7 @@ def test_dust_unreadable(bvm, tmp_path):
         open(f"{root}/{p}", "wb").write(b"x" * 100)
     os.chmod(root + "/locked", 0)
     try:
-        for cmd, want in (("dust", "100%"),):
+        for cmd, want in (("du", "2 files"), ("dust", "100%")):
             r = subprocess.run([sys.executable, "-m", "quiver.cli", cmd, root], text=True,
                                capture_output=True, env={**os.environ, "PYTHONPATH": _REPO})
             assert want in r.stdout and r.returncode == 1           # a total AND a failure

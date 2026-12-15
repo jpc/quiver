@@ -44,12 +44,17 @@ def _shard_ex(out, n):
     return f"{ps[0]} .. {ps[-1]} + {out}.footer" if n > 1 else ps[0]
 
 
-def _du(path):
+def _du(path, cmd="du"):
+    from .dust import check_root, report_errors
     from .exec import blocks
     from .progress import Progress
+    check_root(cmd, path)
+    errors = []
     with Progress(os.path.abspath(path)) as pg:             # draws only when stderr is a terminal
-        nb, nf = blocks.du(path, progress=pg)
+        nb, nf = blocks.du(path, progress=pg, errors=errors)
     print(f"{nf:,} files  {nb/1e9:.3f} GB")
+    if report_errors(cmd, errors):                          # a partial total, but still a total
+        sys.exit(1)
 
 
 def main(argv=None):
@@ -210,7 +215,7 @@ def main(argv=None):
             print(blocks.rsync(args.src, args.dst, bvm, args.n, j))
     elif args.cmd == "scan":
         if os.path.isdir(args.path):
-            _du(args.path)
+            _du(args.path, "scan")
         else:
             paths = _expand(args.path)
             if not paths:

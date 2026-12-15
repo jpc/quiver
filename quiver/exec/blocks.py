@@ -37,12 +37,17 @@ def _stat_rows(members):
     return pl.DataFrame(members, schema=schema).with_columns(pl.col("link").fill_null(""))
 
 
-def scan_fs(root, chunk_rows=50000, bvm_exe=None, workers=32, progress=None):
+def scan_fs(root, chunk_rows=50000, bvm_exe=None, workers=32, progress=None, errors=None):
     """SCAN(FS): STREAM STAT batches from the PARALLEL bvm filesystem walk (SCAN_FS: a
     per-directory work queue over the walker pool, fd-relative openat/fstatat — the one
     scanner used everywhere), path,size,mode,mtime_ns,uid,gid,link, NO bodies read. Yields
-    polars batches as they stream in so the planner works on data as it arrives."""
-    sess = _Bvm(bvm_exe or default_bvm(), workers); sess.scan_fs(0, os.path.abspath(root))
+    polars batches as they stream in so the planner works on data as it arrives.
+    Unreadable directories raise at the end of the scan, unless an `errors` list is given:
+    then they are appended to it as (path, -errno)."""
+    sess = _Bvm(bvm_exe or default_bvm(), workers)
+    if errors is not None:
+        sess.strict, sess.errors = False, errors
+    sess.scan_fs(0, os.path.abspath(root))
     if progress:
         progress.attach(sess)
     try:
@@ -143,10 +148,11 @@ def _glob_pred(globs):
 
 
 # ------------------------------------------------------------------ fs tools (du/rm/cp)
-def du(root, apparent=True, progress=None):
-    """Sum member sizes under `root`. Returns (nbytes, nfiles). `progress`: a progress.Progress."""
+def du(root, apparent=True, progress=None, errors=None):
+    """Sum member sizes under `root`. Returns (nbytes, nfiles). `progress`: a progress.Progress;
+    `errors`: see scan_fs."""
     nb = nf = 0
-    for b in scan_fs(root, progress=progress):
+    for b in scan_fs(root, progress=progress, errors=errors):
         n = int(b["size"].sum())
         nb += n; nf += b.height
         if progress:
