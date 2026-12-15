@@ -83,6 +83,7 @@ apt install liburing-dev libssl-dev   # build deps
 make -C quiver/exec                    # builds quiver-exec + templates
 PYTHONPATH=. python3 -m quiver.tests.run_all   # 18 groups
 PYTHONPATH=. python3 -m quiver.cli du /some/tree
+PYTHONPATH=. python3 -m quiver.cli dust /some/tree     # largest dirs/files, drawn like du-dust
 PYTHONPATH=. python3 -m quiver.cli pack --tar /some/tree out.tar
 python3 -c "from quiver import nock; print(nock.read_index('out.tar'))"
 ```

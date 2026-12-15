@@ -87,6 +87,83 @@ def test_cli_find_du(bvm, tmp_path):
     assert "entries" not in _q("du", root)                # no status line when stderr is a pipe
 
 
+def _walk_usage(root):
+    """The oracle: {relpath: apparent bytes below it}, files and dirs, by os.walk."""
+    tot = {}
+    for dp, dns, fns in os.walk(root):
+        for n in [dp] + [os.path.join(dp, f) for f in fns]:
+            sz, p = os.lstat(n).st_size, os.path.relpath(n, root)
+            p = "" if p == "." else p
+            while True:
+                tot[p] = tot.get(p, 0) + sz
+                if not p:
+                    break
+                p = os.path.dirname(p)
+    return tot
+
+
+def test_dust_usage(bvm, tmp_path):
+    from quiver import dust
+    root = str(tmp_path / "t")
+    for i in range(300):
+        p = f"{root}/d{i % 7}/e{i % 3}/f{i}.bin"
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(b"x" * (i * 37 + 1))
+    os.makedirs(root + "/empty")
+    truth = _walk_usage(root)
+    nodes, errs = dust.usage(root, top=None, apparent=True)
+    assert not errs
+    assert dict(nodes.select("path", "size").iter_rows()) == truth
+    for n in (1, 5, 40):                                  # top-n: the largest, and always a tree
+        got = dust.usage(root, top=n, apparent=True)[0]
+        paths = got["path"].to_list()
+        assert len(paths) == n + 1 and paths[0] == ""
+        assert sorted(got["size"].to_list()[1:], reverse=True) == \
+            sorted((v for k, v in truth.items() if k), reverse=True)[:n]
+        assert all(os.path.dirname(p) in paths for p in paths if p)
+    d1 = dust.usage(root, top=None, depth=1, apparent=True)[0]
+    assert set(d1["path"]) == {"", "empty"} | {f"d{i}" for i in range(7)}
+    fc = dust.usage(root, top=None, filecount=True)[0]
+    assert fc.row(0)[:2] == ("", 300)
+
+
+def test_dust_links_and_names(bvm, tmp_path):
+    from quiver import dust
+    root = str(tmp_path / "t"); os.makedirs(root + "/a")
+    open(root + "/a/big", "wb").write(os.urandom(1 << 20))
+    os.link(root + "/a/big", root + "/hard")
+    os.symlink("a/big", root + "/soft")
+    open(root + "/a/bad\n\x1b[31mname", "wb").write(b"x")
+    nodes, _ = dust.usage(root, top=None)
+    sz = dict(nodes.select("path", "size").iter_rows())
+    assert sz["soft"] == 0
+    assert sorted((sz["a/big"], sz["hard"]))[0] == 0      # one inode, counted once
+    assert (1 << 20) <= sz[""] < (2 << 20)
+    out = _q("dust", "-w", "90", root)
+    assert "\x1b" not in out and "bad\\n\\x1b[31mname" in out
+    assert len({len(l) for l in out.splitlines()}) == 1   # every row fills the same width
+    assert out.splitlines()[-1].endswith("100%")
+    assert _q("dust", "-r", root).splitlines()[0].endswith("100%")
+    assert _q("dust", "-w", "20", root)                   # too narrow for bars: still a tree
+
+
+def test_dust_unreadable(bvm, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    root = str(tmp_path / "t"); os.makedirs(root + "/locked")
+    for p in ("a", "b", "locked/c"):
+        open(f"{root}/{p}", "wb").write(b"x" * 100)
+    os.chmod(root + "/locked", 0)
+    try:
+        for cmd, want in (("dust", "100%"),):
+            r = subprocess.run([sys.executable, "-m", "quiver.cli", cmd, root], text=True,
+                               capture_output=True, env={**os.environ, "PYTHONPATH": _REPO})
+            assert want in r.stdout and r.returncode == 1           # a total AND a failure
+            assert "locked: Permission denied" in r.stderr and "Traceback" not in r.stderr
+    finally:
+        os.chmod(root + "/locked", 0o755)
+
+
 def test_progress_tty():
     import types
     from quiver.progress import Progress

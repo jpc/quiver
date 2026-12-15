@@ -11,6 +11,7 @@ by a Python planner (blocks.py). Verbs:
     sync SRC DST             rsync — local, or networked+encrypted (--host/--ctrl/--data)
     scan PATH                nock: member count/listing; dir: du summary
     du PATH                  apparent size + file count
+    dust [PATH]              largest dirs/files as a tree with usage bars (like du-dust)
     rm PATH                  parallel delete
     cp SRC DST               parallel recursive copy (mode+mtime preserved)
     serve ARCHIVE            browse a nock over HTTP
@@ -132,6 +133,18 @@ def main(argv=None):
     a.add_argument("--complete", metavar="ROOT", nargs="?", const="",
                    help="completeness: footer member set vs ROOT tree (catches DROPPED members)")
     a = sub.add_parser("du", help="apparent size + file count"); a.add_argument("path")
+    a = sub.add_parser("dust", help="largest dirs/files as a tree with usage bars")
+    a.add_argument("path", nargs="?", default=".")
+    a.add_argument("-n", "--lines", type=int, metavar="N",
+                   help="show the N largest entries (default: what fits the terminal)")
+    a.add_argument("-d", "--depth", type=int, metavar="D", help="show at most D levels")
+    a.add_argument("-s", "--apparent-size", action="store_true",
+                   help="file lengths instead of allocated blocks")
+    a.add_argument("-f", "--filecount", action="store_true", help="count files instead of bytes")
+    a.add_argument("-D", "--only-dir", action="store_true", help="directories only")
+    a.add_argument("-r", "--reverse", action="store_true", help="biggest at the top")
+    a.add_argument("-w", "--width", type=int, help="output width (default: the terminal's)")
+    a.add_argument("-c", "--no-colors", action="store_true")
     a = sub.add_parser("rm"); a.add_argument("path")
     a.add_argument("--procs", type=int, default=1, help="fork N bvm unlinker processes (separate WEKA clients)")
     a = sub.add_parser("cp"); a.add_argument("src"); a.add_argument("dst")
@@ -282,6 +295,9 @@ def main(argv=None):
             sys.exit(1)
     elif args.cmd == "du":
         _du(args.path)
+    elif args.cmd == "dust":
+        from . import dust
+        dust.main(args)
     elif args.cmd == "rm":
         print(f"{blocks.rm(args.path, j, bvm_exe=blocks.default_bvm(), procs=args.procs):,} removed")
     elif args.cmd == "cp":
