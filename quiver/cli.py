@@ -44,14 +44,14 @@ def _shard_ex(out, n):
     return f"{ps[0]} .. {ps[-1]} + {out}.footer" if n > 1 else ps[0]
 
 
-def _du(path, cmd="du"):
+def _du(path, cmd="du", xdev=False):
     from .dust import check_root, report_errors
     from .exec import blocks
     from .progress import Progress
     check_root(cmd, path)
     errors = []
     with Progress(os.path.abspath(path)) as pg:             # draws only when stderr is a terminal
-        nb, nf = blocks.du(path, progress=pg, errors=errors)
+        nb, nf = blocks.du(path, progress=pg, xdev=xdev, errors=errors)
     print(f"{nf:,} files  {nb/1e9:.3f} GB")
     if report_errors(cmd, errors):                          # a partial total, but still a total
         sys.exit(1)
@@ -138,6 +138,8 @@ def main(argv=None):
     a.add_argument("--complete", metavar="ROOT", nargs="?", const="",
                    help="completeness: footer member set vs ROOT tree (catches DROPPED members)")
     a = sub.add_parser("du", help="apparent size + file count"); a.add_argument("path")
+    a.add_argument("-x", "--one-file-system", action="store_true",
+                   help="skip directories on other filesystems")
     a = sub.add_parser("dust", help="largest dirs/files as a tree with usage bars")
     a.add_argument("path", nargs="?", default=".")
     a.add_argument("-n", "--lines", type=int, metavar="N",
@@ -148,6 +150,8 @@ def main(argv=None):
     a.add_argument("-f", "--filecount", action="store_true", help="count files instead of bytes")
     a.add_argument("-D", "--only-dir", action="store_true", help="directories only")
     a.add_argument("-r", "--reverse", action="store_true", help="biggest at the top")
+    a.add_argument("-x", "--one-file-system", action="store_true",
+                   help="skip directories on other filesystems")
     a.add_argument("-w", "--width", type=int, help="output width (default: the terminal's)")
     a.add_argument("-c", "--no-colors", action="store_true")
     a = sub.add_parser("rm"); a.add_argument("path")
@@ -299,7 +303,7 @@ def main(argv=None):
         if not ok:
             sys.exit(1)
     elif args.cmd == "du":
-        _du(args.path)
+        _du(args.path, xdev=args.one_file_system)
     elif args.cmd == "dust":
         from . import dust
         dust.main(args)

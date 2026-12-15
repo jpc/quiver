@@ -15,6 +15,8 @@
  *   2 DEST  [u16 plen][path]
  *   4 OPEN_TAR [u32 sid][i64 frame_bytes][u8 flags: bit0=stat_only bit1=tar_compat][u16 plen][path]
  *   5 SCAN_FS  [u32 sid][u16 plen][root]        (full stat per entry; dir rows too)
+ *        all SCANs: then [u16 n]([u8 flags][u16 plen][pat])* ignore patterns, then an OPTIONAL
+ *        [u8 bit0=xdev] (SCAN_FS / SCAN_DIRS: skip directories on another filesystem)
  *  14 SCAN_NAMES [u32 sid][u16 plen][root]      (readdir + d_type only, NO lstat — rm/enumerate)
  *  16 SCAN_DIRS  [u32 sid][u16 plen][root]      (as SCAN_FS, but STREAMING-COMPLETE dir chunks:
  *        each directory's OWN row is emitted by its own walk carrying child_count in `in_off`
@@ -1684,6 +1686,7 @@ typedef struct ScanCtx {
     uint32_t sid; int names_only, diragg;
     int rootfd;                                          /* reopen anchor for the EMFILE path */
     IgnorePat *ign; int nign;                            /* .quiverignore: pruned IN THE WALK */
+    int xdev; dev_t dev;                                 /* stay on the root's filesystem (du -x) */
     pthread_mutex_t mu;                                  /* guards pending, im, and the accumulator */
     long pending;                                        /* dirs enqueued for this scan, not yet finished */
     IMap im;                                             /* hardlink map (full-stat) */
@@ -1905,6 +1908,9 @@ static void *scan_walker(void *arg) {
                     if (!isdir && !islnk && !S_ISREG(st.st_mode)) { free(cr); continue; }  /* skip specials */
                 }
                 if (c->nign && ign_match(c, cr, nm, isdir)) { free(cr); continue; }   /* PRUNED */
+                /* a mount point: no row, no descent. DIRECTORIES only, as du/find do -- overlayfs
+                 * may report its files under a different st_dev than the directory they are in */
+                if (c->xdev && isdir && st.st_dev != c->dev) { free(cr); continue; }
                 /* counted AFTER pruning/skips, so the aggregates cover exactly the rows that
                  * reach the consumer -- which is what a group_by over the output would give */
                 dcnt++; dtot += (int64_t)st.st_size;
@@ -2087,7 +2093,7 @@ static void *scan_walker(void *arg) {
 }
 /* seed a scan: open root, make a ScanCtx + its first DirJob (pending=1) */
 static void scan_start(uint32_t sid, const char *root, int names_only, int diragg,
-                       IgnorePat *ign, int nign) {
+                       IgnorePat *ign, int nign, int xdev) {
     int rfd = open(root, O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (rfd < 0) { for (int i = 0; i < nign; i++) free(ign[i].pat); free(ign);
         emit_eof(sid); return; }                            /* unreadable root: empty scan */
@@ -2096,6 +2102,7 @@ static void scan_start(uint32_t sid, const char *root, int names_only, int dirag
     ScanCtx *c = calloc(1, sizeof *c); c->sid=sid; c->names_only=names_only; c->diragg=diragg;
     c->pending=1; c->rootfd = dup(rfd);      /* held for the scan: the deferred-open anchor */
     c->ign = ign; c->nign = nign;
+    c->xdev = xdev && !names_only; c->dev = rst.st_dev;     /* names-only has no st_dev to test */
     pthread_mutex_init(&c->mu, 0);
     if (g_scan_prof) __atomic_store_n(&sp_wall, now_ns(), __ATOMIC_RELAXED);
     DirJob *j = malloc(sizeof *j); j->ctx=c; j->dfd=rfd; j->rel=strdup(""); j->next=NULL;
@@ -2345,7 +2352,8 @@ int main(int argc, char **argv) {
             uint16_t npat = RD(uint16_t, p);
             IgnorePat *ign = npat ? calloc(npat, sizeof(IgnorePat)) : NULL;
             for (uint16_t k = 0; k < npat; k++) { ign[k].flags = RD(uint8_t, p); ign[k].pat = readstr(&p); }
-            scan_start(sid, root, type == 14, type == 16, ign, npat); free(root); }
+            int xdev = p < msg + len ? (RD(uint8_t, p) & 1) : 0;      /* optional trailing flags */
+            scan_start(sid, root, type == 14, type == 16, ign, npat, xdev); free(root); }
         else if (type == 15) {                          /* MANIFEST: digest+chunk paths (delta planning) */
             uint32_t sid = RD(uint32_t, p); char *root = readstr(&p);
             const uint8_t *bp[3];

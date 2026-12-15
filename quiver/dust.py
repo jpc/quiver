@@ -40,14 +40,14 @@ def _largest(parts, n):
 
 
 def usage(root, top=20, depth=None, apparent=False, filecount=False, only_dir=False,
-          workers=32, bvm_exe=None, progress=None):
+          workers=32, bvm_exe=None, progress=None, xdev=False):
     """Scan `root`; return (nodes, errors). `nodes` is a frame of path (relative, "" = root),
     size, depth, mode: the root plus its `top` largest descendants (None = all of them) no
-    deeper than `depth`. `errors` is [(path, -errno)] for what could not be read."""
+    deeper than `depth`. `xdev` stays on root's filesystem. `errors` is [(path, -errno)] for what could not be read."""
     from .exec.blocks import _Bvm, _stat_df, default_bvm
     sess = _Bvm(bvm_exe or default_bvm(), workers, qmax=64)    # we only read(): bounded is safe
     sess.strict = False                                        # unreadable dirs are reported
-    sess.scan_dirs(0, os.path.abspath(root))
+    sess.scan_dirs(0, os.path.abspath(root), xdev=xdev)
     if progress:
         progress.attach(sess)
 
@@ -266,7 +266,8 @@ def main(args):
         None if args.depth is not None else max(term.lines, 30) - 10)
     with Progress(root) as pg:
         nodes, errors = usage(root, top=top, depth=args.depth, apparent=args.apparent_size,
-                              filecount=args.filecount, only_dir=args.only_dir, progress=pg)
+                              filecount=args.filecount, only_dir=args.only_dir, progress=pg,
+                              xdev=args.one_file_system)
     color = sys.stdout.isatty() and not args.no_colors and "NO_COLOR" not in os.environ
     for ln in render(nodes, os.path.basename(root) or "/", width=args.width or term.columns,
                      color=color, biggest_first=args.reverse, filecount=args.filecount):

@@ -1,5 +1,5 @@
 """End-to-end tests for the blocks-based `quiver` CLI (quiver/cli.py)."""
-import io, os, sys, shutil, subprocess, tarfile, hashlib, time
+import io, os, sys, shutil, subprocess, tarfile, hashlib, tempfile, time
 import pytest
 import zstandard
 
@@ -162,6 +162,22 @@ def test_du_dust_unreadable(bvm, tmp_path):
             assert "locked: Permission denied" in r.stderr and "Traceback" not in r.stderr
     finally:
         os.chmod(root + "/locked", 0o755)
+
+
+def test_one_file_system(bvm):
+    from quiver import dust
+    from quiver.exec import blocks
+    if not os.path.isdir("/dev/shm") or os.stat("/dev").st_dev == os.stat("/dev/shm").st_dev:
+        pytest.skip("/dev/shm is not a separate mount")
+    with tempfile.NamedTemporaryFile(dir="/dev/shm") as f:
+        f.write(b"x" * 100); f.flush()
+        rel = os.path.relpath(f.name, "/dev")
+        every = dust.usage("/dev", top=None)[0]["path"].to_list()
+        one = dust.usage("/dev", top=None, xdev=True)[0]["path"].to_list()
+        assert rel in every and not any(p.split("/")[0] == "shm" for p in one)
+        n_all, n_one = (sum(b["path"].str.contains(rel, literal=True).sum() for b in
+                            blocks.scan_fs("/dev", xdev=x, errors=[])) for x in (False, True))
+        assert (n_all, n_one) == (1, 0)
 
 
 def test_progress_tty():

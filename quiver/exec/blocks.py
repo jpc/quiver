@@ -37,17 +37,18 @@ def _stat_rows(members):
     return pl.DataFrame(members, schema=schema).with_columns(pl.col("link").fill_null(""))
 
 
-def scan_fs(root, chunk_rows=50000, bvm_exe=None, workers=32, progress=None, errors=None):
+def scan_fs(root, chunk_rows=50000, bvm_exe=None, workers=32, progress=None, xdev=False,
+            errors=None):
     """SCAN(FS): STREAM STAT batches from the PARALLEL bvm filesystem walk (SCAN_FS: a
     per-directory work queue over the walker pool, fd-relative openat/fstatat — the one
     scanner used everywhere), path,size,mode,mtime_ns,uid,gid,link, NO bodies read. Yields
-    polars batches as they stream in so the planner works on data as it arrives.
-    Unreadable directories raise at the end of the scan, unless an `errors` list is given:
-    then they are appended to it as (path, -errno)."""
+    polars batches as they stream in so the planner works on data as it arrives. `xdev` stays
+    on root's filesystem. Unreadable directories raise at the end of the scan, unless an
+    `errors` list is given: then they are appended to it as (path, -errno)."""
     sess = _Bvm(bvm_exe or default_bvm(), workers)
     if errors is not None:
         sess.strict, sess.errors = False, errors
-    sess.scan_fs(0, os.path.abspath(root))
+    sess.scan_fs(0, os.path.abspath(root), xdev=xdev)
     if progress:
         progress.attach(sess)
     try:
@@ -148,11 +149,11 @@ def _glob_pred(globs):
 
 
 # ------------------------------------------------------------------ fs tools (du/rm/cp)
-def du(root, apparent=True, progress=None, errors=None):
+def du(root, apparent=True, progress=None, xdev=False, errors=None):
     """Sum member sizes under `root`. Returns (nbytes, nfiles). `progress`: a progress.Progress;
-    `errors`: see scan_fs."""
+    `xdev`/`errors`: see scan_fs."""
     nb = nf = 0
-    for b in scan_fs(root, progress=progress, errors=errors):
+    for b in scan_fs(root, progress=progress, xdev=xdev, errors=errors):
         n = int(b["size"].sum())
         nb += n; nf += b.height
         if progress:
@@ -757,17 +758,17 @@ class _Bvm:
     def open_tar(self, sid, path, frame_bytes, stat_only=0, tar_compat=0):
         flags = (stat_only & 1) | ((1 if tar_compat else 0) << 1)
         self._send(4, struct.pack("<IqB", sid, frame_bytes, flags) + _s(path))
-    def scan_fs(self, sid, root, ignore=None):
-        self._send(5, struct.pack("<I", sid) + _s(root) + _ign_wire(ignore))
+    def scan_fs(self, sid, root, ignore=None, xdev=False):      # xdev: skip other filesystems
+        self._send(5, struct.pack("<I", sid) + _s(root) + _ign_wire(ignore) + b"\x01" * xdev)
     def scan_names(self, sid, root, ignore=None):   # readdir-only, no lstat
         self._send(14, struct.pack("<I", sid) + _s(root) + _ign_wire(ignore))
-    def scan_dirs(self, sid, root, ignore=None):
+    def scan_dirs(self, sid, root, ignore=None, xdev=False):
         """SCAN_FS in complete-directory-chunk form: every dir row carries child_count in
         `in_off` and dir_total_size in `digest`, the scan root gets a row, and no batch ever
         splits a directory. Lets a consumer compute ducl's aggregates (or diff a directory as
         a unit, rsync-style) from the STREAM -- plain scan_fs forces materializing the whole
         table, which is ~200 GB at full-mount scale. Files carry the usual in_off/digest."""
-        self._send(16, struct.pack("<I", sid) + _s(root) + _ign_wire(ignore))
+        self._send(16, struct.pack("<I", sid) + _s(root) + _ign_wire(ignore) + b"\x01" * xdev)
     def manifest(self, sid, root, paths):   # digest+CDC-manifest these files (delta planning)
         s_ = paths if isinstance(paths, pl.Series) else pl.Series(list(paths), dtype=pl.Utf8)
         self._send(15, struct.pack("<I", sid) + _s(root) + _ipc_bytes(s_.rename("path").to_frame()))
