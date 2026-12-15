@@ -43,6 +43,14 @@ def _shard_ex(out, n):
     return f"{ps[0]} .. {ps[-1]} + {out}.footer" if n > 1 else ps[0]
 
 
+def _du(path):
+    from .exec import blocks
+    from .progress import Progress
+    with Progress(os.path.abspath(path)) as pg:             # draws only when stderr is a terminal
+        nb, nf = blocks.du(path, progress=pg)
+    print(f"{nf:,} files  {nb/1e9:.3f} GB")
+
+
 def main(argv=None):
     from .exec import blocks
     p = argparse.ArgumentParser(prog="quiver", description="BLOCKS archive/sync engine")
@@ -123,7 +131,7 @@ def main(argv=None):
     a.add_argument("--merkle", action="store_true", help="authenticate the footer Merkle tree only")
     a.add_argument("--complete", metavar="ROOT", nargs="?", const="",
                    help="completeness: footer member set vs ROOT tree (catches DROPPED members)")
-    a = sub.add_parser("du"); a.add_argument("path")
+    a = sub.add_parser("du", help="apparent size + file count"); a.add_argument("path")
     a = sub.add_parser("rm"); a.add_argument("path")
     a.add_argument("--procs", type=int, default=1, help="fork N bvm unlinker processes (separate WEKA clients)")
     a = sub.add_parser("cp"); a.add_argument("src"); a.add_argument("dst")
@@ -189,7 +197,7 @@ def main(argv=None):
             print(blocks.rsync(args.src, args.dst, bvm, args.n, j))
     elif args.cmd == "scan":
         if os.path.isdir(args.path):
-            nb, nf = blocks.du(args.path); print(f"{nf:,} files  {nb/1e9:.3f} GB")
+            _du(args.path)
         else:
             paths = _expand(args.path)
             if not paths:
@@ -273,7 +281,7 @@ def main(argv=None):
         if not ok:
             sys.exit(1)
     elif args.cmd == "du":
-        nb, nf = blocks.du(args.path); print(f"{nf:,} files  {nb/1e9:.3f} GB")
+        _du(args.path)
     elif args.cmd == "rm":
         print(f"{blocks.rm(args.path, j, bvm_exe=blocks.default_bvm(), procs=args.procs):,} removed")
     elif args.cmd == "cp":

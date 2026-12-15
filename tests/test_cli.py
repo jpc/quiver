@@ -84,6 +84,28 @@ def test_cli_find_du(bvm, tmp_path):
     big = [l for l in _q("find", root, "--min-size", "500").splitlines() if not l.startswith("#")]
     assert len(big) == 4                                  # the i==5 files, one per dir
     assert "40 files" in _q("du", root)
+    assert "entries" not in _q("du", root)                # no status line when stderr is a pipe
+
+
+def test_progress_tty():
+    import types
+    from quiver.progress import Progress
+
+    class Tty(io.StringIO):
+        def isatty(self): return True
+    s = Tty()
+    with Progress("/some/" + "long/" * 40, stream=s, enabled=True) as p:
+        p.attach(types.SimpleNamespace(perf_series=[
+            {"scan_entries": 1000, "wall_ns": 10**9}, {"scan_entries": 3000, "wall_ns": 2 * 10**9}]))
+        p.add(10, 5 << 20)
+        ln = p.line(width=80)
+        assert "3,000 entries" in ln and "2,000/s" in ln and "5.0M" in ln and len(ln) < 80
+        time.sleep(0.6)
+    assert "scanning" in s.getvalue() and s.getvalue().endswith("\r\x1b[K")
+    s2 = io.StringIO()                                    # not a terminal: silent
+    with Progress("/x", stream=s2):
+        time.sleep(0.5)
+    assert s2.getvalue() == ""
 
 
 def test_cli_glob_set(bvm, tmp_path):
