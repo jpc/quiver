@@ -108,9 +108,18 @@ python3 -c "from quiver import nock; print(nock.read_index('out.tar'))"
 
 Prototype consolidated through P0–P2 of [docs/PLAN.md](docs/PLAN.md);
 18 integration test groups (GNU tar interop, oracle scan parity,
-crash-resume, live-sshd remote sync, moto S3). Not yet handled:
-symlinks, hardlink preservation in cp, sparse files, xattrs — see the
-plan before pointing it at trees it didn't create.
+crash-resume, live-sshd remote sync, moto S3).
+
+Symlinks and hardlinks are kept as links by `pack`, `unpack`, `cp` and
+`sync`. A hardlinked file is stored once, under the alphabetically
+first of its names (except that `pack --files-from` does not notice
+links between two listed directories and stores both). `pack
+--dereference` stores what symlinks point to instead, like `tar -h`.
+`quiver.open` does not follow symlinks stored in an archive, so pack
+with `--dereference` if readers need those paths.
+
+Not yet handled: sparse files (the holes are read and stored as zeros)
+and xattrs — see the plan before pointing it at trees it didn't create.
 
 ## Credits
 

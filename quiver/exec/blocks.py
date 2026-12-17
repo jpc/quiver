@@ -1051,6 +1051,22 @@ _SC_SCHEMA = {"path": pl.Utf8, "size": pl.Int64, "mode": pl.Int64, "mtime_ns": p
               "uid": pl.Int64, "gid": pl.Int64, "in_off": pl.Int64, "link": pl.Utf8}
 
 
+def _canon_links(sc):
+    """Name each hardlinked file by the SMALLEST of its paths. The parallel walk calls whichever
+    path it meets first the file and the others links to it, so readdir order and thread timing
+    would decide what the archive says. Swapping the two names is enough: all paths of one inode
+    share the same metadata."""
+    hard = (pl.col("in_off") == 1) & (pl.col("link") != "")
+    sw = (sc.lazy().filter(hard).group_by("link").agg(new=pl.col("path").min())
+          .filter(pl.col("new") < pl.col("link")).collect())
+    if not sw.height:
+        return sc
+    old, new = sw["link"], sw["new"]
+    return sc.with_columns(
+        path=pl.col("path").replace(pl.concat([old, new]), pl.concat([new, old])),
+        link=pl.when(hard).then(pl.col("link").replace(old, new)).otherwise(pl.col("link")))
+
+
 def _scan_to_stat(b, root, ign=None):
     """Issue SCAN_FS on `b` and drain the streamed fs STAT (Arrow batches) into two
     normalized frames: (files+links, dirs sorted by path) — the one scan front end
@@ -1072,7 +1088,7 @@ def _scan_to_stat(b, root, ign=None):
                 dparts.append(nm.filter(pl.col("is_dir") == 1).drop("is_dir"))
     sc = pl.concat(parts) if parts else pl.DataFrame(schema=_SC_SCHEMA)
     dirs = (pl.concat(dparts) if dparts else pl.DataFrame(schema=_SC_SCHEMA)).sort("path")
-    return sc, dirs
+    return _canon_links(sc), dirs
 
 
 def _lstat_rows(root, paths, follow=True, workers=64):
@@ -1130,7 +1146,7 @@ def _scan_many(bvm_exe, root, subdirs, nworkers=16):
         dparts.append(nm.filter(pl.col("is_dir") == 1).drop("is_dir"))
     b.finish()                                          # an unreadable directory raises here
     emp = pl.DataFrame(schema=_SC_SCHEMA)
-    return pl.concat([emp] + parts), pl.concat([emp] + dparts)
+    return _canon_links(pl.concat([emp] + parts)), pl.concat([emp] + dparts)
 
 
 def _dereference(bvm_exe, root, sc, dirs, nworkers=16):

@@ -463,6 +463,7 @@ def test_cli_hardlinks(bvm, tmp_path):
     root = str(tmp_path / "tree"); os.makedirs(root + "/sub")
     open(f"{root}/orig", "wb").write(b"shared" * 10)
     os.link(f"{root}/orig", f"{root}/hl1"); os.link(f"{root}/orig", f"{root}/sub/hl2")
+    # whatever order the scan meets them in, the smallest path ("hl1") is the file
     os.symlink("orig", f"{root}/sy")
     nk = str(tmp_path / "p.nock")
     out = _q("pack", root, nk)
@@ -479,7 +480,7 @@ def test_cli_hardlinks(bvm, tmp_path):
     with tarfile.open(fileobj=_io.BytesIO(data)) as tf:
         for m in tf:
             (hl if m.islnk() else sy if m.issym() else {})[m.name] = m.linkname
-    assert hl == {"hl1": "orig", "sub/hl2": "orig"} and sy == {"sy": "orig"}
+    assert hl == {"orig": "hl1", "sub/hl2": "hl1"} and sy == {"sy": "orig"}
 
 
 def test_cli_cp_sync_links(bvm, tmp_path):
