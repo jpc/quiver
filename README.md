@@ -32,6 +32,22 @@ quiver/exec/build-deps.sh && make -C quiver/exec bvm   # or: make -C quiver/exec
 pip install -e ".[dev]"
 ```
 
+## Reading archives in place
+
+```bash
+quiver pack /data out.nock --codec store --files-from list.txt --max-bytes 120G
+```
+
+```python
+import quiver
+a = quiver.open("out.nock", prefix="set7/")
+a.buffer("set7/vad/00001.arrow")          # zero-copy view of the mmapped archive
+a.read("set7/vad/00001.arrow", 4096, 100) # or a byte range, also from compressed archives
+```
+
+`--codec store` writes a plain tar plus an index, for files that are already compressed inside.
+See [docs/STORE.md](docs/STORE.md).
+
 ## The one idea
 
 ```

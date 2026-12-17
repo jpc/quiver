@@ -8,6 +8,7 @@ the snapshot chain, and the Merkle root over them.
 """ 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import struct
@@ -136,14 +137,25 @@ def footer_path(path: str) -> str:
     return side if os.path.exists(side) else path
 
 
+@contextlib.contextmanager
+def _footer_file(path):
+    """The footer of a local store, or an already open seek/read object (quiver.nock.reader hands
+    in one over a remote source)."""
+    if hasattr(path, "read"):
+        yield path
+    else:
+        with open(footer_path(path), "rb") as f:
+            yield f
+
+
 def read_directory(path: str, at: int | None = None, with_prev: bool = False):
     """Return the footer batch directory [(off, clen, first_row, nrow), ...], or None if
     there is no chunked footer. Reads only ~32 B/batch — no batch is decompressed.
     `at` = the file size AT SNAPSHOT TIME (its trailer end) to read an OLDER snapshot's
     footer from the append-only chain; None = the latest (file end). `with_prev` also
     returns the previous snapshot's `at` (or None)."""
-    with open(footer_path(path), "rb") as f:
-        end = at if at is not None else os.fstat(f.fileno()).st_size
+    with _footer_file(path) as f:
+        end = at if at is not None else f.seek(0, 2)
         f.seek(end - TRAILER_LEN)
         dir_clen, magic = struct.unpack("<Q", f.read(8))[0], f.read(len(MAGIC_CHUNK))
         if magic != MAGIC_CHUNK:
@@ -175,7 +187,7 @@ def iter_batches(path: str, batches=None, at: int | None = None):
     import zstandard as _z
     dctx = _z.ZstdDecompressor()
     want = None if batches is None else set(batches)
-    with open(footer_path(path), "rb") as f:
+    with _footer_file(path) as f:
         for i, (off, clen, first, nrow) in enumerate(ents):
             if want is not None and i not in want:
                 continue
