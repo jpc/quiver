@@ -80,8 +80,37 @@ static unsigned char g_key[crypto_secretstream_xchacha20poly1305_KEYBYTES]; stat
  * for networked rsync, frames sharded across them. */
 typedef struct { int fd; int is_sock; int enc; int64_t cursor; int64_t flushed; pthread_mutex_t mu;
                  int64_t unflushed;                      /* page-cache hygiene high-water */
-                 crypto_secretstream_xchacha20poly1305_state st; } Sink;
+                 crypto_secretstream_xchacha20poly1305_state st;
+                 /* SPLIT FILES (see turn_wait): jobs numbered in plan order, and how many of them
+                  * have passed each step. `ordered` latches at the first piece of a split file. */
+                 uint64_t nseq, turn[3]; int ordered; pthread_cond_t cv;
+                 blake3_hasher hs; } Sink;               /* running digest of the current split file */
 static Sink g_sinks[1024]; static int g_nsinks;
+/* ---- plan-order turns -------------------------------------------------------------------
+ * A file bigger than the frame cap is packed as several frames. Read and compress run in
+ * parallel, but the frames must sit next to each other and in order, or `zstd -dc | tar x`
+ * breaks. So a piece (and every job planned after one) takes three steps in plan order:
+ *   T_RESV  reserve pack budget -- else later pieces could hold it all while waiting below
+ *   T_HASH  add its bytes to the file's one BLAKE3 digest
+ *   T_CLAIM take its place in the sink (the write itself happens outside the turn)
+ * Jobs planned before the first piece only count themselves past each step, so ordinary
+ * frames never wait. A waiting job depends only on earlier jobs, and the queue is FIFO, so
+ * those are already running: no deadlock -- as long as EVERY job passes EVERY step, also
+ * when it fails. */
+enum { T_RESV, T_HASH, T_CLAIM };
+static void turn_wait_locked(Sink *sk, int step, uint64_t seq) {
+    while (sk->turn[step] != seq) pthread_cond_wait(&sk->cv, &sk->mu);
+}
+static void turn_pass_locked(Sink *sk, int step) {
+    sk->turn[step]++;
+    if (sk->ordered) pthread_cond_broadcast(&sk->cv);    /* only ordered jobs ever wait */
+}
+static void turn_wait(Sink *sk, int step, uint64_t seq) {
+    pthread_mutex_lock(&sk->mu); turn_wait_locked(sk, step, seq); pthread_mutex_unlock(&sk->mu);
+}
+static void turn_pass(Sink *sk, int step) {
+    pthread_mutex_lock(&sk->mu); turn_pass_locked(sk, step); pthread_mutex_unlock(&sk->mu);
+}
 static int write_all(int fd, const void *buf, size_t n){ size_t o=0; while(o<n){ ssize_t r=write(fd,(const char*)buf+o,n-o);
     if(r<=0){ if(r<0&&errno==EINTR) continue; return -1; } o+=r; } return 0; }
 static int pwrite_all(int fd, const void *buf, size_t n, off_t off){ size_t o=0; while(o<n){
@@ -706,6 +735,7 @@ typedef struct {
     int tar_compat;                          /* J_PACK_FILES: write hdr+body+pad (valid tar) */
     int64_t coff, clen;                      /* J_SCATTER; J_PACK_FILES+store: coff = where it goes */
     int store;                               /* J_PACK_FILES: no codec, write at `coff` (STORE_FILES) */
+    int counted, ordered; uint64_t seq;      /* J_PACK_FILES to a file sink: its turn (turn_wait) */
 } Job;
 static void job_free(Job *j) { if (j->memb) { for (uint32_t i = 0; i < j->nmemb; i++) { free(j->memb[i].path); free(j->memb[i].link); } free(j->memb); } free(j->root); free(j); }
 
@@ -769,6 +799,7 @@ typedef struct { ZSTD_CCtx *c; ZSTD_DCtx *d; uint8_t *cb; size_t ccap; uint8_t *
                  int id; int64_t jt0; int32_t jjq, jbusy;         /* per-frame cost accounting */
                  int ffd; char fpath[4096];                       /* last source fd, kept open */
                  struct io_uring ring; int ring_ok, ring_direct;  /* small-member batch reader */
+                 Job *pj; int claimed;                            /* pack job whose turn do_compress takes */
                  int64_t *boff, *bgot; uint32_t bcap; } W;        /* per-member slot / bytes read */
 /* STREAMING whole-file BLAKE3 + CDC manifest, in a fixed window instead of the whole file.
  * The manifest job used to materialize the entire file to hash it — the same unbounded
@@ -1086,11 +1117,13 @@ static void do_compress(W *w, uint8_t *src, size_t len, uint64_t frame_id, uint3
     } else {                                            /* file sink: pwrite at reserved offset */
         size_t wlen = cl;                                /* padding room reserved above */
         pthread_mutex_lock(&sk->mu);
+        if (w->pj && w->pj->ordered) turn_wait_locked(sk, T_CLAIM, w->pj->seq);
         if (g_sink_direct) {                             /* 4 KB-aligned slot, rounded length */
             sk->cursor = align_up(sk->cursor, SINK_ALIGN);
             wlen = (size_t)align_up((int64_t)cl, SINK_ALIGN);
         }
         int64_t coff = sk->cursor; sk->cursor += (int64_t)wlen;
+        if (w->pj) { turn_pass_locked(sk, T_CLAIM); w->claimed = 1; }
         pthread_mutex_unlock(&sk->mu);
         int64_t tw = now_ns(); int wrc;
         if (direct) {                                   /* block headers only: 3B per 128KB */
@@ -1190,6 +1223,11 @@ static int store_stream(W *w, Job *j, Member *m, const char *full, int64_t *dige
     if (!rc) { uint8_t h8[8]; blake3_hasher_finalize(&hs, h8, 8); memcpy(digest, h8, 8); }
     return rc;
 }
+/* tar header bytes in front of this row's body: only the first piece of a split file has one */
+static int64_t pack_hlen(const Job *j, const Member *m) {
+    return j->tar_compat && m->out_off == 0
+        ? tar_hlen2(strlen(m->path), m->link ? strlen(m->link) : 0) : 0;
+}
 int g_busy;                                      /* workers currently EXECUTING a job */
 static void *worker(void *arg) {
     W *w = arg; char full[4096];
@@ -1225,11 +1263,15 @@ static void *worker(void *arg) {
             for (uint32_t i = 0; i < j->nmemb; i++) {
                 Member *m = &j->memb[i];
                 int64_t psz = m->mtype == 0 ? m->size : 0;
-                est += (j->tar_compat ? tar_hlen2(strlen(m->path), m->link ? strlen(m->link) : 0) : 0)
+                est += pack_hlen(j, m)
                      + psz + (j->tar_compat ? 512 : 0);
             }
             int64_t resv = est * 2 + (16 << 20);          /* frame + compressBound-ish */
+            Sink *psk = &g_sinks[j->sink_id];
+            if (j->ordered) turn_wait(psk, T_RESV, j->seq);
             pack_reserve(resv);
+            if (j->counted) turn_pass(psk, T_RESV);
+            int hashed = 0; w->pj = j->counted ? j : NULL; w->claimed = 0;
             /* LAYOUT IS THE PLANNER'S: every member occupies exactly hlen + m->size (+pad)
              * bytes at the planner's cum-sum offset, no matter what happens at read time —
              * an unreadable/shrunk/grown file zero-fills its slot and reports emit_err
@@ -1250,8 +1292,7 @@ static void *worker(void *arg) {
                 for (uint32_t i = 0; i < j->nmemb; i++) {
                     Member *m = &j->memb[i];
                     int64_t psz = m->mtype == 0 ? m->size : 0;
-                    int64_t hl = j->tar_compat
-                        ? tar_hlen2(strlen(m->path), m->link ? strlen(m->link) : 0) : 0;
+                    int64_t hl = pack_hlen(j, m);
                     w->boff[i] = (int64_t)(at + hl);
                     w->bgot[i] = -1;                     /* -1 = not prefetched */
                     at += hl + psz + (j->tar_compat ? (((psz + 511) & ~511LL) - psz) : 0);
@@ -1269,7 +1310,7 @@ static void *worker(void *arg) {
                 Member *m = &j->memb[i]; size_t pl = strlen(m->path);
                 int64_t psz = m->mtype == 0 ? m->size : 0;   /* bodyless types: header only */
                 int64_t pad = j->tar_compat ? (((psz + 511) & ~511LL) - psz) : 0;
-                int64_t hlen = j->tar_compat ? tar_hlen2(pl, m->link ? strlen(m->link) : 0) : 0;
+                int64_t hlen = pack_hlen(j, m);
                 if (ensure(&w->ob, &w->ocap, blen + hlen + psz + pad)) {
                     /* Cannot buffer this member's slot (a member is materialized whole — a
                      * 50 TiB SPARSE file asks for a 50 TiB buffer). The old code broke out of
@@ -1281,9 +1322,10 @@ static void *worker(void *arg) {
                      * LOST, which is the truth. */
                     w->err = -ENOMEM; emit_err(m->path, -ENOMEM); frame_lost = 1; break;
                 }
-                if (j->tar_compat)                       /* header SYNTHESIZED here from STAT cols */
+                if (hlen)                                /* header SYNTHESIZED here from STAT cols */
                     blen += tar_emit_hdr2(w->ob + blen, m->path, m->link, m->mtype,
-                                          m->mode, m->uid, m->gid, (uint64_t)psz, m->mtime / 1000000000LL);
+                                          m->mode, m->uid, m->gid,
+                                          (uint64_t)(m->fsize ? m->fsize : psz), m->mtime / 1000000000LL);
                 int64_t body_off = blen; int64_t got = 0;
                 if (m->mtype != 0) { }                   /* dir/link: no body to read */
                 else if (w->bgot[i] >= 0 && !(j->store && w->bgot[i] != psz)) {   /* fetched above;
@@ -1340,8 +1382,21 @@ static void *worker(void *arg) {
                     if (psz >= CDC_CUTOFF && !j->store)      /* manifests serve backup's deltas */
                         mlen = cdc_manifest(w->ob + body_off, (size_t)psz, &w->mb, &w->mbcap);
                     ST(ns_hash, now_ns() - th);
+                    if (m->fsize && j->ordered) {        /* piece: the LAST one reports the file's digest */
+                        if (!hashed) { turn_wait(psk, T_HASH, j->seq); hashed = 1; }
+                        th = now_ns();                   /* our turn: nobody else touches psk->hs */
+                        if (m->out_off == 0) blake3_hasher_init(&psk->hs);
+                        blake3_hasher_update(&psk->hs, w->ob + body_off, (size_t)psz);
+                        if (m->out_off + psz == m->fsize) {
+                            uint8_t h8[8]; blake3_hasher_finalize(&psk->hs, h8, 8); memcpy(&dg, h8, 8); }
+                        ST(ns_hash, now_ns() - th);
+                    }
                     bc_tail_digest(&sb, dg, w->mb, mlen);
                 }
+            }
+            if (j->counted) {
+                if (j->ordered && !hashed) turn_wait(psk, T_HASH, j->seq);
+                turn_pass(psk, T_HASH);
             }
             if (!frame_lost) {
                 size_t slen; uint8_t *sblob = bc_arrow(&sb, &slen);
@@ -1358,6 +1413,11 @@ static void *worker(void *arg) {
                 if (!werr) emit_bstat(0, (int64_t)j->frame_id, &sb); /* digests -> planner (footer) */
             }
             bc_free(&sb);
+            if (j->counted && !w->claimed) {             /* failed before the sink: still pass the step */
+                if (j->ordered) turn_wait(psk, T_CLAIM, j->seq);
+                turn_pass(psk, T_CLAIM);
+            }
+            w->pj = NULL;
             pack_release(resv);
             wshrink(&w->ob, &w->ocap); wshrink(&w->cb, &w->ccap); wshrink(&w->mb, &w->mbcap);
         } else if (j->kind == J_MANIFEST) {
@@ -2436,6 +2496,7 @@ int main(int argc, char **argv) {
         uint8_t type = msg[0]; uint8_t *p = msg + 1;
         if (type == 1) { uint32_t sid = RD(uint32_t, p); uint8_t kind = RD(uint8_t, p); int64_t start = RD(int64_t, p);
             char *spec = readstr(&p); Sink *sk = &g_sinks[sid]; pthread_mutex_init(&sk->mu, 0);
+            pthread_cond_init(&sk->cv, 0);
             if (kind == 1) { sk->fd = tcp_connect(spec); sk->is_sock = 1;
                 if (sk->fd >= 0 && g_have_key) {        /* AEAD: send the stream header first */
                     unsigned char hdr[crypto_secretstream_xchacha20poly1305_HEADERBYTES];
@@ -2483,18 +2544,20 @@ int main(int argc, char **argv) {
              * [level][sink][tar_compat][root] + ONE Arrow batch, MANY frames, TYPED members:
              * fid i64, type u8 (0 file / 5 dir / 2 symlink / 1 hardlink), mode i32, size i64,
              * mtime_ns i64, uid i32, gid i32, src_off i64 (range reads: pack file bytes
-             * [src_off, src_off+size) — delta literal runs), path, link -> 22 buffers. Dirs+links are
+             * [src_off, src_off+size) — delta literal runs), path, link, fsize i64 (whole-file size when
+             * the row is one piece of a split file that must land in order, else 0) -> 24 buffers. Dirs+links are
              * bodyless tar entries synthesized in the workers — FULL tar parity, one path. */
             uint32_t level = RD(uint32_t, p), sink_id = RD(uint32_t, p);
             uint8_t tc = RD(uint8_t, p); char *root = readstr(&p);
-            const uint8_t *bp[22];
-            ARROW_FOREACH(p, bp, 22) {
+            const uint8_t *bp[24];
+            ARROW_FOREACH(p, bp, 24) {
             const int64_t *fi = (const int64_t *)bp[1], *sz = (const int64_t *)bp[7], *mt = (const int64_t *)bp[9];
             const uint8_t *ty = bp[3];
             const int32_t *md = (const int32_t *)bp[5], *ui = (const int32_t *)bp[11], *gi = (const int32_t *)bp[13];
             const int64_t *so = (const int64_t *)bp[15];
             const int64_t *po = (const int64_t *)bp[17]; const char *pd = (const char *)bp[18];
             const int64_t *lo = (const int64_t *)bp[20]; const char *ld = (const char *)bp[21];
+            const int64_t *fz = (const int64_t *)bp[23];
             for (int64_t s = 0; s < n; ) {
                 int64_t e = s + 1;
                 while (e < n && fi[e] == fi[s]) e++;
@@ -2510,8 +2573,17 @@ int main(int argc, char **argv) {
                 for (int64_t k = s; k < e; k++) { Member *m = &j->memb[k - s];
                     m->mtype = ty[k]; m->mode = (uint32_t)md[k]; m->size = sz[k]; m->mtime = mt[k];
                     m->uid = (uint32_t)ui[k]; m->gid = (uint32_t)gi[k]; m->out_off = type == 18 ? 0 : so[k];   /* src_off */
+                    m->fsize = fz[k]; if (m->fsize) j->ordered = 1;
                     m->path = strndup(pd + po[k], (size_t)(po[k+1] - po[k]));
                     m->link = lo[k+1] > lo[k] ? strndup(ld + lo[k], (size_t)(lo[k+1] - lo[k])) : NULL; }
+                Sink *sk = &g_sinks[sink_id];
+                if (type == 7 && !sk->is_sock) {         /* number it; once a piece is planned, the
+                                                          * order holds for everything after it */
+                    pthread_mutex_lock(&sk->mu);
+                    if (j->ordered) sk->ordered = 1;
+                    j->counted = 1; j->seq = sk->nseq++; j->ordered = sk->ordered;
+                    pthread_mutex_unlock(&sk->mu);
+                } else j->ordered = 0;
                 jq_push(&g_jq, j);
                 s = e;
             }

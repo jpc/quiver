@@ -261,7 +261,9 @@ def verify(nock, sample=None, workers=32):
     import threading
     import blake3 as _b3
     from concurrent.futures import ThreadPoolExecutor
-    df = scan_nock(nock).filter(pl.col("frame") >= 0)
+    df = scan_nock(nock)
+    split = df.filter(pl.col("frame") == -4) if "extents" in df.columns else df.clear()
+    df = df.filter(pl.col("frame") >= 0)
     short = []
     if "shard" not in df.columns:
         df = df.with_columns(shard=pl.lit(0, pl.Int64))
@@ -329,10 +331,52 @@ def verify(nock, sample=None, workers=32):
                 if len(badpaths) < 8:
                     badpaths.append(p_)
 
+    def _split(k):
+        """A file kept as EXTENTS (big file, or a backup delta): stitch it frame by frame and
+        check its digest; backup's split files have none, but their chunk hashes cover them."""
+        r = split.row(k, named=True)
+        want = _parse_manifest(r["chunks"])[1] if r["digest"] == -1 and r["chunks"] else []
+        if r["digest"] == -1 and not want:
+            with mu:
+                undig[0] += 1
+            return
+        h, at, ok, ci, last, body = _b3.blake3(), 0, True, 0, None, b""
+        try:
+            for coff, clen, io_, n, oo, sh in _parse_extents(r["extents"]):
+                if last != (sh, coff):                   # neighbours of a delta share a frame
+                    comp = os.pread(fds[sh], clen, coff); last = (sh, coff)
+                    body = comp if comp[:4] != ZMAGIC else zstd.ZstdDecompressor().decompress(comp)
+                part = memoryview(body)[io_:io_ + n]
+                if len(part) != n or oo != at:
+                    ok = False; break
+                at += n
+                if not want:
+                    h.update(part); continue
+                q = 0                                    # chunks never straddle extents
+                while q < n and ok:
+                    cl, hid = want[ci]; ci += 1
+                    ok = _b3.blake3(part[q:q + cl]).digest(length=16) == hid; q += cl
+                if not ok:
+                    break
+        except Exception:
+            with mu:
+                bad[0] += 1; badpaths.append(r["path"])
+            return
+        ok = ok and at == r["size"] and (ci == len(want) if want else
+             int.from_bytes(h.digest(length=8), "little", signed=True) == r["digest"])
+        with mu:
+            checked[0] += 1
+            if not ok:
+                mism[0] += 1; badpaths.append(r["path"])
+
+    sidx = range(split.height)                           # a sample takes its share of split files
+    if sample is not None and frames.height:
+        sidx = _r.sample(sidx, min(split.height, -(-split.height * len(idx) // frames.height)))
     try:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             list(ex.map(_structural, range(frames.height), chunksize=256))
             list(ex.map(_deep, idx, chunksize=16))
+            list(ex.map(_split, sidx))
     finally:
         for fd in fds:
             os.close(fd)
@@ -461,7 +505,7 @@ def _wal_stat(path):
     frame,in_off,coff,clen}. This IS the manifest of what content exists and where."""
     committed, _, _ = _wal_load(path)
     parts = [s for _, _, s in committed.values()]
-    return pl.concat(parts, how="vertical_relaxed") if parts else _stat_rows([])
+    return pl.concat(parts, how="diagonal_relaxed") if parts else _stat_rows([])   # older WALs: fewer cols
 
 
 def _read_msg(f):
@@ -797,10 +841,17 @@ class _Bvm:
         self._send(6, struct.pack("<QQII", block, frame, level, sink_id))
     PACK_SCHEMA = {"fid": pl.Int64, "type": pl.UInt8, "mode": pl.Int32, "size": pl.Int64,
                    "mtime_ns": pl.Int64, "uid": pl.Int32, "gid": pl.Int32,
-                   "src_off": pl.Int64, "path": pl.Utf8, "link": pl.Utf8}
+                   "src_off": pl.Int64, "path": pl.Utf8, "link": pl.Utf8, "fsize": pl.Int64}
     # src_off: pack file bytes [src_off, src_off+size) — delta literal runs; 0 = whole file
+    # fsize: set on the pieces of a split file that must land in the sink in order (tar): the
+    # whole file's size. 0/absent = a whole member, or a piece whose place does not matter
     # type: 0 file, 5 dir, 2 symlink, 1 hardlink — dirs+links are BODYLESS tar entries
     # synthesized in bvm (full tar parity through the one typed path)
+    @staticmethod
+    def _pack_ipc(df):
+        return _ipc_bytes(df if "fsize" in df.columns else
+                          df.with_columns(fsize=pl.lit(0, pl.Int64)))
+
     def pack_files_df(self, level, root, df, sink_id=0, tar_compat=0):
         """ARROW pack, MANY FRAMES PER MESSAGE: frame id is the `fid` COLUMN; bvm cuts jobs
         at fid changes. NO header blobs on the wire: bvm workers SYNTHESIZE tar headers from
@@ -810,30 +861,29 @@ class _Bvm:
         offset and zero-fills/truncates a changed file (reporting it), never shifting
         neighbours."""
         # A SPLIT MEMBER (src_off != 0, i.e. one file packed as several pieces) is legal only
-        # where the footer's EXTENT row is what reassembles it. Two consumers reassemble by
-        # NAME instead and would silently truncate to the last piece:
-        #   - tar_compat: N pieces emit N ustar headers with the same name; `tar -x` keeps the
-        #     last one (measured: a 12 MB file extracted as 4 MB). If you ever want tar output
-        #     for split members, give each piece its own name (`foo.bin.qpart00001`) or use
-        #     GNU multi-volume ('M' typeflag) — but then it is no longer one tar member.
+        # where the footer's EXTENT row is what reassembles it. Two consumers do not read it:
+        #   - tar_compat: the pieces must be ADJACENT and in order behind ONE header. Setting
+        #     `fsize` on them makes bvm do that; without it they land wherever they finish.
         #   - socket sinks: the receiver's apply path opens each member O_WRONLY|O_CREAT|
         #     O_TRUNC and writes its slice, so piece 2 truncates piece 1.
         if "src_off" in df.columns and df.height:
             split = df.filter((pl.col("type") == 0) & (pl.col("src_off") != 0))
-            if split.height and (tar_compat or sink_id in self._sock_sinks):
-                who = "tar_compat" if tar_compat else f"socket sink {sink_id}"
+            sock = sink_id in self._sock_sinks
+            if tar_compat and not sock and "fsize" in df.columns:
+                split = split.filter(pl.col("fsize") == 0)
+            if split.height and (tar_compat or sock):
+                who = f"socket sink {sink_id}" if sock else "tar_compat without `fsize`"
                 raise ValueError(
                     f"{who} cannot carry split members ({split.height} piece(s), e.g. "
-                    f"{split['path'][0]!r} at src_off {split['src_off'][0]}): both reassemble "
-                    f"by name and would silently keep only the last piece. Pack whole members "
-                    f"there, or give each piece a distinct name.")
+                    f"{split['path'][0]!r} at src_off {split['src_off'][0]}): the file would "
+                    f"silently come out wrong. Pack whole members there.")
         self._send(7, struct.pack("<IIB", level, sink_id, 1 if tar_compat else 0)
-                   + _s(root) + _ipc_bytes(df))
+                   + _s(root) + self._pack_ipc(df))
 
     def store_files_df(self, root, df, sink_id=0):
         """STORE_FILES: PACK_SCHEMA rows as for pack_files_df, but no codec, and `src_off` is the
         absolute sink offset of the row's FRAME (the same value on every row of a frame)."""
-        self._send(18, struct.pack("<IIB", 0, sink_id, 1) + _s(root) + _ipc_bytes(df))
+        self._send(18, struct.pack("<IIB", 0, sink_id, 1) + _s(root) + self._pack_ipc(df))
 
     def copy_members_df(self, block, frame, level, df, sink_id=0, tar_compat=0):
         """ARROW copy-members: same columns as PACK_FILES minus fid (block+frame are scalars,
@@ -1385,7 +1435,7 @@ def _frame_bounds(sizes, frame_bytes):
 
 
 def pack_fs_c(root, out, wal_path, bvm_exe, nworkers=16, level=6, frame_bytes=1 << 20,
-              tar_compat=True, predicate=None, stat=None):
+              tar_compat=True, predicate=None, stat=None, frame_cap=None):
     """INCREMENTAL fs pack in the corrected architecture: bvm (C) WALKS the tree and
     STREAMS STAT up; here (Py) we WAL-diff + frame the delta and stream COPY_FRAME
     plans down; bvm reads + compresses + streams DONE; we assemble the footer + WAL.
@@ -1393,16 +1443,25 @@ def pack_fs_c(root, out, wal_path, bvm_exe, nworkers=16, level=6, frame_bytes=1 
     inlines a planner-formatted tar header before each body (+ a trailing EOF frame) so
     the data section is a valid tar (zstd -dc out | tar x).
 
+    A file bigger than `frame_cap` (64 MB) is SPLIT into frames of that size, so memory is
+    bounded by nworkers x frame_cap and one big file is compressed by all workers. Its pieces
+    come after all small files and land next to each other, in order, behind one tar header
+    (bvm's plan-order turns); its footer row is an EXTENT row (frame -4) like backup's, with
+    the digest of the whole file.
+
     KNOWN EDGE (pre-existing): a `predicate` that excludes a hardlink's CANONICAL path but
     keeps another link to the same inode orphans that link row (unpack skips it) — which
     side is canonical is scan-order-dependent. Filter whole subtrees to avoid it."""
     import numpy as np
     prior = _wal_stat(wal_path).unique(subset="path", keep="last", maintain_order=True)
-    if "chunks" not in prior.columns:                    # WALs from before manifests
-        prior = prior.with_columns(chunks=pl.lit(None, pl.Binary))
-    pf = prior.filter(pl.col("frame") >= 0)
-    cursor = int((pf["coff"] + pf["clen"]).max()) if pf.height else 0
-    fid = int(pf["frame"].max()) + 1 if pf.height else 0
+    for c_ in ("chunks", "extents"):                     # WALs from before manifests / splitting
+        if c_ not in prior.columns:
+            prior = prior.with_columns(pl.lit(None, pl.Binary).alias(c_))
+    committed, cursor, _ = _wal_load(wal_path)           # append after the last committed frame
+    fid = max(committed) + 1 if committed else 0
+    frame_cap = max(frame_cap or DEFAULT_FRAME_CAP, frame_bytes)   # so no frame holds two pieces
+    if frame_cap % 512:                                  # of one file; tar pads only the last
+        raise ValueError("frame_cap must be a multiple of 512")
     _drop_stale(out)                                     # `out` may have been a sharded store
     b = _Bvm(bvm_exe, nworkers)
     b.sink(0, out, start=cursor)
@@ -1418,26 +1477,36 @@ def pack_fs_c(root, out, wal_path, bvm_exe, nworkers=16, level=6, frame_bytes=1 
     j = files.join(prior.select(path="path", size_p="size", mtime_p="mtime_ns", frame_p="frame",
                                 in_off_p="in_off", coff_p="coff", clen_p="clen",
                                 mode_p="mode", uid_p="uid", gid_p="gid",
-                                digest_p="digest", chunks_p="chunks"),
+                                digest_p="digest", chunks_p="chunks", extents_p="extents"),
                    on="path", how="left", maintain_order="left")
-    unch = (pl.col("frame_p") >= 0) & (pl.col("size_p") == pl.col("size")) \
+    unch = ((pl.col("frame_p") >= 0) | (pl.col("frame_p") == -4)) & (pl.col("size_p") == pl.col("size")) \
         & (pl.col("mtime_p") == pl.col("mtime_ns"))
     reuse = j.filter(unch).select(                        # the PRIOR row, verbatim
         path="path", size="size_p", mode="mode_p", mtime_ns="mtime_p", uid="uid_p", gid="gid_p",
         frame="frame_p", in_off="in_off_p", coff="coff_p", clen="clen_p",
-        digest="digest_p", link=pl.lit("", pl.Utf8), chunks="chunks_p")
+        digest="digest_p", link=pl.lit("", pl.Utf8), chunks="chunks_p", extents="extents_p")
     topack = j.filter(~unch.fill_null(False)).select(files.columns)
     # ONE TYPED member stream: dirs first (parents lexicographically precede children),
-    # then files, then links LAST (a hardlink entry must follow its target in the tar).
+    # then files, then the pieces of big files, then links LAST (a hardlink entry must follow
+    # its target in the tar).
     # Dirs+links are bodyless — full tar parity through the same unified path.
-    typed = pl.concat([
-        dirs.with_columns(type=pl.lit(5, pl.UInt8)),
-        topack.with_columns(type=pl.lit(0, pl.UInt8)),
-        links.with_columns(type=pl.when(pl.col("in_off") == 1).then(1).otherwise(2).cast(pl.UInt8)),
-    ]) if tar_compat else topack.with_columns(type=pl.lit(0, pl.UInt8))
+    whole = dict(src_off=pl.lit(0, pl.Int64), fsize=pl.lit(0, pl.Int64))
+    big = topack.filter(pl.col("size") > frame_cap)
+    cuts = [(i, o, n) for i, sz in enumerate(big["size"]) for o, n in _pieces(0, sz, frame_cap)]
+    cuts = pl.DataFrame(cuts, schema={"i": pl.Int64, "o": pl.Int64, "n": pl.Int64}, orient="row")
+    pieces = big[cuts["i"]].with_columns(type=pl.lit(0, pl.UInt8), fsize=pl.col("size"),
+                                         src_off=cuts["o"], size=cuts["n"])
+    typed = [topack.filter(pl.col("size") <= frame_cap).with_columns(type=pl.lit(0, pl.UInt8), **whole)]
+    typed.append(pieces.select(typed[0].columns))
+    if tar_compat:
+        typed.insert(0, dirs.with_columns(type=pl.lit(5, pl.UInt8), **whole))
+        typed.append(links.with_columns(
+            type=pl.when(pl.col("in_off") == 1).then(1).otherwise(2).cast(pl.UInt8), **whole))
+    typed = pl.concat(typed)
     types = typed["type"].to_numpy()
     sizes = np.where(types == 0, typed["size"].to_numpy(), 0)
     hlens = _tar_hlens(typed["path"], typed["link"]) if tar_compat else np.zeros(sizes.size, np.int64)
+    hlens = np.where(typed["src_off"].to_numpy() == 0, hlens, 0)   # later pieces: body only
     step = hlens + (((sizes + 511) & ~511) if tar_compat else sizes)   # header+body budget
     bounds, pre, fidx = _frame_bounds(step, frame_bytes)
     nframes = len(bounds) - 1
@@ -1451,15 +1520,17 @@ def pack_fs_c(root, out, wal_path, bvm_exe, nworkers=16, level=6, frame_bytes=1 
                         pdf.slice(int(ba[c]), int(ba[e] - ba[c])).select(
                             fid="fid", type="type", mode="mode32", size="size", mtime_ns="mtime_ns",
                             uid=pl.col("uid").cast(pl.Int32), gid=pl.col("gid").cast(pl.Int32),
-                            src_off=pl.lit(0, pl.Int64), path="path", link="link"),
+                            src_off="src_off", path="path", link="link", fsize="fsize"),
                         tar_compat=tar_compat)
         c = e
     locs = b.finish()
-    digs = [d.filter(pl.col("digest") != -1).select("path", "digest", "chunks")
-            for _s2, _blk, d in b.stats]
+    digs = [d.filter(pl.col("is_dir") == 0, pl.col("link") == "").select(
+                "path", "digest", "chunks", frame=pl.lit(blk, pl.Int64))
+            for _s2, blk, d in b.stats]                  # a file's pieces: one row per frame
     digs = (pl.concat(digs) if digs else
-            pl.DataFrame(schema={"path": pl.Utf8, "digest": pl.Int64, "chunks": pl.Binary})
-            ).unique(subset="path", keep="last")
+            pl.DataFrame(schema={"path": pl.Utf8, "digest": pl.Int64, "chunks": pl.Binary,
+                                 "frame": pl.Int64})
+            ).unique(subset=["path", "frame"], keep="last")
     # footer locators, VECTORIZED: within-frame exclusive cumsum of (hlen + laid-out size)
     gcum = pre
     fstart = gcum[np.asarray(bounds[:-1], dtype=np.int64)]
@@ -1475,36 +1546,52 @@ def pack_fs_c(root, out, wal_path, bvm_exe, nworkers=16, level=6, frame_bytes=1 
         coff=pl.Series(np.repeat(coff_a, np.diff(bounds))),
         clen=pl.Series(np.repeat(clen_a, np.diff(bounds))),
         digest=pl.lit(-1, pl.Int64))
-    packed = footer_all.filter(pl.col("type") == 0).with_columns(
-        in_off=pl.col("in_off_out")).select(STAT_COLS).drop("digest").join(
-        digs, on="path", how="left", maintain_order="left").with_columns(   # worker digests
-        digest=pl.col("digest").fill_null(-1))
+    frows = footer_all.filter(pl.col("type") == 0).with_columns(in_off=pl.col("in_off_out")).drop(
+        "digest").join(digs, on=["path", "frame"], how="left", maintain_order="left").with_columns(
+        digest=pl.col("digest").fill_null(-1),           # worker digests
+        extents=pl.lit(None, pl.Binary))
+    cols13 = STAT_COLS + ["chunks", "extents"]
+    packed = frows.filter(pl.col("fsize") == 0).select(cols13)
+    split, split_end = [], []                            # EXTENT rows, and each file's last frame
+    for (_p,), g in frows.filter(pl.col("fsize") > 0).group_by("path", maintain_order=True):
+        m = g.row(-1, named=True)                        # the last piece carries the file's digest
+        split_end.append(m["frame"])
+        split.append(dict(m, size=m["fsize"], frame=-4, in_off=-1, coff=-1, clen=-1,
+                          chunks=_cat_manifests(g["chunks"]),
+                          extents=_pack_extents(g.select("coff", "clen", "in_off", "size", "src_off").rows())))
+    split = pl.DataFrame(split, schema=frows.schema).select(cols13)
     drows = footer_all.filter(pl.col("type") == 5).select(   # dir rows: frame -1 (metadata only)
         path="path", size=pl.lit(0, pl.Int64), mode="mode", mtime_ns="mtime_ns",
         uid="uid", gid="gid", frame=pl.lit(-1, pl.Int64), in_off=pl.lit(-1, pl.Int64),
         coff=pl.lit(-1, pl.Int64), clen=pl.lit(-1, pl.Int64),
         digest=pl.lit(-1, pl.Int64), link=pl.lit("", pl.Utf8),
-        chunks=pl.lit(None, pl.Binary))
+        chunks=pl.lit(None, pl.Binary), extents=pl.lit(None, pl.Binary))
     lrows = links.select(                                 # footer link rows (frame -2 sym / -3 hard)
         path="path", size="size", mode="mode", mtime_ns="mtime_ns", uid="uid", gid="gid",
         frame=pl.when(pl.col("in_off") == 1).then(-3).otherwise(-2).cast(pl.Int64),
         in_off=pl.lit(-1, pl.Int64), coff=pl.lit(-1, pl.Int64), clen=pl.lit(-1, pl.Int64),
-        digest=pl.lit(-1, pl.Int64), link="link", chunks=pl.lit(None, pl.Binary))
+        digest=pl.lit(-1, pl.Int64), link="link", chunks=pl.lit(None, pl.Binary),
+        extents=pl.lit(None, pl.Binary))
     end = max(cursor, int((coff_a + clen_a).max()) if nframes else cursor)
     wal = open(wal_path, "ab" if prior.height else "wb")
     pk = packed
     fidarr = pk["frame"].to_numpy()                      # file rows, frame-sorted by construction
     lo = np.searchsorted(fidarr, np.arange(nframes) + fid, side="left")
     hi = np.searchsorted(fidarr, np.arange(nframes) + fid, side="right")
+    ends = {f: i for i, f in enumerate(split_end)}       # a split file commits with its last piece
     for k in range(nframes):                             # WAL: the frame's FILE rows, O(1) slices
-        _wal_append(wal, fid + k, int(coff_a[k] + clen_a[k]), pk.slice(int(lo[k]), int(hi[k] - lo[k])))
+        rows = pk.slice(int(lo[k]), int(hi[k] - lo[k]))
+        if fid + k in ends:
+            rows = pl.concat([rows, split.slice(ends[fid + k], 1)])
+        _wal_append(wal, fid + k, int(coff_a[k] + clen_a[k]), rows)
     wal.close()
     fd = os.open(out, os.O_RDWR); os.ftruncate(fd, end)
     if tar_compat:
         end = _tar_eof_frame(fd, end, level)             # trailing EOF frame -> a clean tar
-    cols12 = STAT_COLS + ["chunks"]
-    write_footer(fd, end, [reuse.select(cols12), packed.select(cols12),
-                           drows.select(cols12), lrows.select(cols12)]); os.close(fd)
+    reuse = reuse.select(cols13)
+    write_footer(fd, end, [reuse.filter(pl.col("frame") >= 0), packed,
+                           reuse.filter(pl.col("frame") < 0), split,
+                           drows.select(cols13), lrows.select(cols13)]); os.close(fd)
     seen = sc["path"]
     return dict(unchanged=reuse.height, packed=topack.height, dirs=dirs.height,
                 symlinks=links.filter(pl.col("in_off") != 1).height,
@@ -2965,7 +3052,7 @@ def diff_trees(a, b, bvm_exe, nworkers=8, digest=False):
             sess.open_tar(sid, os.path.abspath(path), 1 << 20, stat_only=1); live += 1
         elif kind == "nock":
             idx = scan_nock(path)
-            for r in idx.filter(pl.col("frame") >= 0).iter_rows(named=True):
+            for r in idx.filter((pl.col("frame") >= 0) | (pl.col("frame") == -4)).iter_rows(named=True):
                 trees[sid][r["path"]] = (r["size"], r["mtime_ns"] // 10**9)
         else:
             raise ValueError(f"bad spec kind {kind}")

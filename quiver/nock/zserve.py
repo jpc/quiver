@@ -34,9 +34,9 @@ class Archive:
         self.path = path
         from ..exec import blocks
         self.files = blocks.store_files(path)           # a sharded store is out + out.1 + ...
-        idx = blocks.scan_nock(path).filter(pl.col("frame") >= 0)   # chunked footer, files only
-        if "shard" not in idx.columns:
-            idx = idx.with_columns(shard=pl.lit(0, pl.Int64))
+        idx = blocks.scan_nock(path).filter(             # chunked footer, files only
+            (pl.col("frame") >= 0) | (pl.col("frame") == -4))       # -4: split over several frames
+        idx = blocks._ensure_cols(idx, {"shard": (pl.Int64, 0), "extents": (pl.Binary, None)})
         self.idx = idx.with_row_index("id").with_columns(
             name=pl.col("path").str.split("/").list.last(),
             ext=pl.col("path").str.extract(r"\.([^./]+)$", 1)
@@ -69,6 +69,10 @@ class Archive:
 
     def member(self, i: int):
         r = self.idx.row(i, named=True)
+        if r["frame"] == -4:
+            from ..exec.blocks import _parse_extents
+            return b"".join(self._frame(sh, coff, clen)[io_:io_ + n] for coff, clen, io_, n, _oo, sh
+                            in _parse_extents(r["extents"])), r
         with open(self.files[r["shard"]], "rb") as f:     # store archive: no frame to decode
             f.seek(r["coff"])
             if f.read(4) != b"\x28\xb5\x2f\xfd":

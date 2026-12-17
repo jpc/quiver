@@ -289,7 +289,7 @@ def _main(argv=None):
             pred = blocks._glob_pred(args.glob)
             tot_m = tot_b = 0
             for p in paths:
-                files = blocks.scan_nock(p).filter(pl.col("frame") >= 0)
+                files = blocks.scan_nock(p).filter((pl.col("frame") >= 0) | (pl.col("frame") == -4))   # -4: split
                 if pred is not None:
                     files = files.filter(pred)
                 tot_m += files.height; tot_b += int(files["size"].sum())
