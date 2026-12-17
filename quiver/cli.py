@@ -4,7 +4,8 @@ One persistent C executor (bvm: SCAN / DECODE / COPY, built on demand from bvm.c
 by a Python planner (blocks.py). Verbs:
 
     recompress OUT IN...     foreign .tar/.tar.zstd... -> one chunked nock (multi-source)
-    pack ROOT OUT            filesystem tree -> nock, incremental via a WAL
+    pack ROOT OUT            filesystem tree -> nock, incremental via a WAL; --codec store writes a
+                             plain tar whose files can be read in place (quiver.open)
     unpack ARCHIVE DEST      nock -> filesystem (--glob subset, --workers frame-parallel)
     extract ARCHIVE DEST     unpack restricted to --glob (random-access member subset)
     diff A B                 streaming tree diff (fs/fs, or tar:/nock: specs)
@@ -39,6 +40,18 @@ def _expand(pattern):
     Replaces the .nockset manifest — several nocks are unioned by reading their footers."""
     import glob
     return sorted(glob.glob(pattern)) or ([pattern] if os.path.exists(pattern) else [])
+
+
+def _nbytes(s):
+    """'500', '120G' (decimal), '128GiB' (binary) -> bytes."""
+    import re
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(i?)B?", s.strip(), re.I)
+    if not m or (m[3] and not m[2]):
+        raise argparse.ArgumentTypeError(f"not a size: {s!r} (try 120G or 128GiB)")
+    n = int(float(m[1]) * (1024 if m[3] else 1000) ** " KMGT".index(m[2].upper() or " "))
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return n
 
 
 def _shard_ex(out, n):
@@ -97,6 +110,16 @@ def _main(argv=None):
     a.add_argument("--glob", action="append", metavar="PAT", help="keep only files matching PAT")
     a.add_argument("--exclude", action="append", metavar="PAT", help="drop files matching PAT")
     a.add_argument("--min-size", type=int, default=0, help="drop files smaller than N bytes")
+    a.add_argument("--codec", choices=("zstd", "store"), default="zstd",
+                   help="store: no compression, a plain tar; files can be mmapped in place")
+    a.add_argument("--files-from", metavar="LIST",
+                   help="pack only these paths (relative to ROOT, one per line, '-' = stdin; or a "
+                        ".parquet with a `path` column); a directory means everything under it")
+    a.add_argument("-0", "--null", action="store_true", help="--files-from LIST is NUL-separated")
+    a.add_argument("--dereference", action="store_true", help="pack what symlinks point to (tar -h)")
+    a.add_argument("--max-bytes", type=_nbytes, metavar="N",
+                   help="with --codec store: split into OUT, OUT.1, ... + OUT.footer, no file over N "
+                        "(e.g. 120G, 128GiB)")
     a = sub.add_parser("unpack", help="nock(s) -> fs; ARCHIVE may be a glob (a 'nockset')")
     a.add_argument("archive"); a.add_argument("dest"); a.add_argument("--glob", action="append")
     a.add_argument("--shuffle", action="store_true", help="randomize frame order (less WEKA dir-lock contention)")
@@ -197,9 +220,35 @@ def _main(argv=None):
     elif args.cmd == "pack":
         bvm = blocks.default_bvm()
         pred = blocks._member_filter(args.glob, args.exclude, args.min_size)
+        store = args.codec == "store"
+        if store and (args.wal or args.no_tar_headers):
+            sys.exit("quiver pack: --codec store is always a whole tar: no --wal or --no-tar-headers")
+        if args.max_bytes and not store:
+            sys.exit("quiver pack: --max-bytes needs --codec store (compressed sizes are not known ahead)")
+        stat = None
+        if store or args.files_from or args.dereference:
+            try:
+                lst = blocks.read_file_list(args.files_from, args.null) if args.files_from else None
+                stat = blocks.select_tree(args.root, bvm, lst, args.dereference, j)
+            except (OSError, ValueError) as e:
+                sys.exit(f"quiver pack: {e}")
+        if store:
+            try:
+                r = blocks.pack_store(args.root, args.out, bvm, nworkers=j, stat=stat,
+                                      predicate=pred, max_bytes=args.max_bytes)
+            except (ValueError, RuntimeError) as e:
+                sys.exit(f"quiver pack: {e}")
+            where = _shard_ex(r["out"], r["shards"])
+            print(f"{r['packed']:,} files  {r['bytes']/1e9:.3f} GB -> {where}")
+            if r["failed"]:
+                for f, why in sorted(r["failed"].items())[:20]:
+                    print(f"quiver pack: {f}: {why}", file=sys.stderr)
+                sys.exit(f"quiver pack: {len(r['failed']):,} file(s) not packed; the rest is in "
+                         f"{r['out']}, not renamed to {args.out}")
+            return
         r = blocks.pack_fs_c(args.root, args.out, args.wal or args.out + ".wal", bvm,
                              nworkers=j, level=args.level, tar_compat=not args.no_tar_headers,
-                             predicate=pred)
+                             predicate=pred, stat=stat)
         print(r)
     elif args.cmd in ("unpack", "extract"):
         bvm = blocks.default_bvm()

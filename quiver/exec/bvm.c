@@ -41,6 +41,8 @@
  *        ORDERING is the planner's: files/dirs/symlinks may interleave freely (mkparents
  *        makes creation order-independent), but hardlinks need their targets on disk and
  *        meta-only needs everything final — send those in their own sessions.
+ *  18 STORE_FILES  as PACK_FILES, but uncompressed and written at the PLANNER's offset: src_off
+ *        carries the frame's absolute offset in the sink (SINK kind 2). docs/STORE.md
  * C->Py:
  *   0 STAT [u32 sid][i64 block][u32 n]( [i64 in_off][i64 size][u32 mode][i64 mtime][u32 uid][u32 gid][u16 plen][path][u16 llen][link] ) — llen>0 = symlink target
  *   1 SRC_EOF [u32 sid]          2 DONE [u32 n]( [u64 frame][u64 coff][u64 clen] )
@@ -79,7 +81,7 @@ static unsigned char g_key[crypto_secretstream_xchacha20poly1305_KEYBYTES]; stat
 typedef struct { int fd; int is_sock; int enc; int64_t cursor; int64_t flushed; pthread_mutex_t mu;
                  int64_t unflushed;                      /* page-cache hygiene high-water */
                  crypto_secretstream_xchacha20poly1305_state st; } Sink;
-static Sink g_sinks[64]; static int g_nsinks;
+static Sink g_sinks[1024]; static int g_nsinks;
 static int write_all(int fd, const void *buf, size_t n){ size_t o=0; while(o<n){ ssize_t r=write(fd,(const char*)buf+o,n-o);
     if(r<=0){ if(r<0&&errno==EINTR) continue; return -1; } o+=r; } return 0; }
 static int pwrite_all(int fd, const void *buf, size_t n, off_t off){ size_t o=0; while(o<n){
@@ -702,7 +704,8 @@ typedef struct {
     uint32_t nmemb; Member *memb;            /* J_PACK_FILES (mode+rel path) / J_SCATTER */
     char *root;                              /* J_PACK_FILES: read root/rel, embed rel */
     int tar_compat;                          /* J_PACK_FILES: write hdr+body+pad (valid tar) */
-    int64_t coff, clen;                      /* J_SCATTER */
+    int64_t coff, clen;                      /* J_SCATTER; J_PACK_FILES+store: coff = where it goes */
+    int store;                               /* J_PACK_FILES: no codec, write at `coff` (STORE_FILES) */
 } Job;
 static void job_free(Job *j) { if (j->memb) { for (uint32_t i = 0; i < j->nmemb; i++) { free(j->memb[i].path); free(j->memb[i].link); } free(j->memb); } free(j->root); free(j); }
 
@@ -1126,6 +1129,67 @@ static void do_compress(W *w, uint8_t *src, size_t len, uint64_t frame_id, uint3
         record_done(frame_id, (uint64_t)coff, cl);
     }
 }
+/* ---- STORE (op 18): no codec, so the PLANNER knows every offset before a byte is read ------
+ * The output is a plain tar laid out by a cumsum of (header + size + pad). Workers write at
+ * planned offsets in any order, files still land contiguous, and nothing is buffered to learn
+ * its size. A buffer rather than splice/copy_file_range: the digest needs the bytes in user
+ * space anyway (docs/STORE.md has the measurements). */
+#define STORE_WIN (4u << 20)
+static int store_write(Sink *sk, const uint8_t *b, size_t n, int64_t off) {
+    int64_t t0 = now_ns(); int rc = pwrite_all(sk->fd, b, n, off);
+    ST(ns_write, now_ns() - t0); ST(wr_bytes, n);
+    /* same dirty-page hygiene as do_compress, but per range: there is no cursor to follow */
+    if (!rc && g_flush_bytes) (void)!sync_file_range(sk->fd, off, n, SYNC_FILE_RANGE_WRITE);
+    return rc ? (errno ? -errno : -EIO) : 0;
+}
+/* Did the file change between the scan and the copy? The header and the footer carry the
+ * scanned size and mtime, so a file that moved on is not the file the archive describes. */
+static int store_changed(int fd, const char *full, const Member *m) {
+    struct stat st;
+    if (fd >= 0 ? fstat(fd, &st) : stat(full, &st)) return -errno;
+    int64_t mt = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    return st.st_size != m->size || mt != m->mtime ? -ESTALE : 0;
+}
+/* One file bigger than STORE_WIN: header, then read -> hash -> write one window at a time.
+ * Returns 0, or -errno for the SOURCE (reported here; the slot stays, zero-filled by the
+ * sink's ftruncate); *werr = -errno for the SINK, which loses the frame. */
+static int store_stream(W *w, Job *j, Member *m, const char *full, int64_t *digest, int *werr) {
+    Sink *sk = &g_sinks[j->sink_id];
+    int64_t hl = tar_hlen2(strlen(m->path), 0), off = j->coff, left = m->size, pos = 0;
+    *werr = 0; *digest = -1;
+    if (ensure(&w->ob, &w->ocap, STORE_WIN)) { *werr = -ENOMEM; return 0; }
+    tar_emit_hdr2(w->ob, m->path, NULL, 0, m->mode, m->uid, m->gid, (uint64_t)m->size, m->mtime / 1000000000LL);
+    if ((*werr = store_write(sk, w->ob, (size_t)hl, off))) return 0;
+    off += hl;
+    int64_t to = now_ns(); int fd = open(full, O_RDONLY | O_CLOEXEC);
+    ST(ns_open, now_ns() - to); ST(n_open, 1);
+    if (fd < 0) return -errno;
+    blake3_hasher hs; blake3_hasher_init(&hs); int rc = 0;
+    while (left > 0) {
+        /* end every write on a window boundary of the OUTPUT: bodies start at any multiple of
+         * 512, and unaligned windows would split a page between two writes every time */
+        int64_t n = STORE_WIN - off % STORE_WIN; if (n > left) n = left;
+        int64_t got = 0, tr = now_ns();
+        while (got < n) {
+            ssize_t r = pread(fd, w->ob + got, (size_t)(n - got), pos + got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { rc = r < 0 ? -errno : -ESTALE; break; }      /* shrank under us */
+            got += r;
+        }
+        ST(ns_read, now_ns() - tr); ST(rd_bytes, got);
+        if (rc) break;
+        int64_t th = now_ns(); blake3_hasher_update(&hs, w->ob, (size_t)n); ST(ns_hash, now_ns() - th);
+        (void)posix_fadvise(fd, pos, n, POSIX_FADV_DONTNEED);
+        if ((*werr = store_write(sk, w->ob, (size_t)n, off))) break;
+        if (g_flush_bytes && off >= 2 * (int64_t)STORE_WIN && pos >= 2 * (int64_t)STORE_WIN)
+            (void)posix_fadvise(sk->fd, off - 2 * (int64_t)STORE_WIN, STORE_WIN, POSIX_FADV_DONTNEED);
+        pos += n; off += n; left -= n;
+    }
+    if (!rc && !*werr) rc = store_changed(fd, full, m);
+    close(fd);
+    if (!rc) { uint8_t h8[8]; blake3_hasher_finalize(&hs, h8, 8); memcpy(digest, h8, 8); }
+    return rc;
+}
 int g_busy;                                      /* workers currently EXECUTING a job */
 static void *worker(void *arg) {
     W *w = arg; char full[4096];
@@ -1140,6 +1204,22 @@ static void *worker(void *arg) {
             BBlock *b = blk_get(j->block_id);               /* ref held since enqueue -> present */
             if (b) do_compress(w, b->buf, b->len, j->frame_id, j->level, j->sink_id, NULL, 0);
             blk_release(j->block_id);                        /* release read-ref (free if retired) */
+        } else if (j->kind == J_PACK_FILES && j->store && j->nmemb == 1 && j->memb[0].mtype == 0
+                   && j->memb[0].size > STORE_WIN / 2) {
+            Member *m = &j->memb[0]; size_t rl = strlen(j->root), pl = strlen(m->path);
+            int64_t dg = -1; int werr = 0, rc = -ENAMETOOLONG;
+            snprintf(full, sizeof full, "%s/%s", j->root, m->path);
+            if (rl + pl + 2 < sizeof full) rc = store_stream(w, j, m, full, &dg, &werr);
+            if (werr) { char fb[64]; snprintf(fb, sizeof fb, "frame %llu", (unsigned long long)j->frame_id);
+                w->err = werr; emit_err(fb, werr); goto job_done; }
+            if (rc) { w->err = rc; emit_err(full, rc); }
+            int64_t hl = tar_hlen2(pl, 0), slot = hl + ((m->size + 511) & ~511LL);
+            record_done_x(j->frame_id, (uint64_t)j->coff, (uint64_t)slot, w->jt0, slot, w->jjq, w->jbusy,
+                          w->id, (int32_t)j->sink_id);
+            BC sb = {0};
+            bc_add_raw(&sb, m->path, NULL, hl, m->size, m->mode, m->mtime, m->uid, m->gid, 0);
+            bc_tail_digest(&sb, dg, w->mb, 0);
+            emit_bstat(0, (int64_t)j->frame_id, &sb); bc_free(&sb);
         } else if (j->kind == J_PACK_FILES) {
             int64_t est = 0;
             for (uint32_t i = 0; i < j->nmemb; i++) {
@@ -1206,7 +1286,8 @@ static void *worker(void *arg) {
                                           m->mode, m->uid, m->gid, (uint64_t)psz, m->mtime / 1000000000LL);
                 int64_t body_off = blen; int64_t got = 0;
                 if (m->mtype != 0) { }                   /* dir/link: no body to read */
-                else if (w->bgot[i] >= 0) {              /* already fetched in the batch above */
+                else if (w->bgot[i] >= 0 && !(j->store && w->bgot[i] != psz)) {   /* fetched above;
+                                                          * STORE retries a miss for its real errno */
                     got = w->bgot[i];
                     if (got != psz) { w->err = -EIO; emit_err(m->path, -EIO); }
                 }
@@ -1242,6 +1323,11 @@ static void *worker(void *arg) {
                     }
                 }
                 if (got < psz) memset(w->ob + blen + got, 0, psz - got);          /* keep the slot's extent */
+                if (j->store && m->mtype == 0 && got == psz && rl + pl + 1 < sizeof full) {
+                    memcpy(full + rl, m->path, pl); full[rl + pl] = 0;
+                    int ch = store_changed(-1, full, m);
+                    if (ch) { w->err = ch; emit_err(full, ch); }
+                }
                 blen += psz;
                 if (j->tar_compat) { memset(w->ob + blen, 0, pad); blen += pad; }  /* pad to 512 */
                 bc_add_raw(&sb, m->path, m->link,
@@ -1251,7 +1337,7 @@ static void *worker(void *arg) {
                     int64_t th = now_ns();
                     int64_t dg = blake3_i64(w->ob + body_off, (size_t)psz);
                     size_t mlen = 0;
-                    if (psz >= CDC_CUTOFF)
+                    if (psz >= CDC_CUTOFF && !j->store)      /* manifests serve backup's deltas */
                         mlen = cdc_manifest(w->ob + body_off, (size_t)psz, &w->mb, &w->mbcap);
                     ST(ns_hash, now_ns() - th);
                     bc_tail_digest(&sb, dg, w->mb, mlen);
@@ -1259,9 +1345,17 @@ static void *worker(void *arg) {
             }
             if (!frame_lost) {
                 size_t slen; uint8_t *sblob = bc_arrow(&sb, &slen);
-                do_compress(w, w->ob, blen, j->frame_id, j->level, j->sink_id, sblob, (uint32_t)slen);
+                int werr = 0;
+                if (j->store) {                          /* planned offset, no codec, no cursor */
+                    werr = store_write(&g_sinks[j->sink_id], w->ob, blen, j->coff);
+                    if (!werr) record_done_x(j->frame_id, (uint64_t)j->coff, blen, w->jt0, (int64_t)blen,
+                                             w->jjq, w->jbusy, w->id, (int32_t)j->sink_id);
+                    else { char fb[64]; snprintf(fb, sizeof fb, "frame %llu", (unsigned long long)j->frame_id);
+                        w->err = werr; emit_err(fb, werr); }
+                } else
+                    do_compress(w, w->ob, blen, j->frame_id, j->level, j->sink_id, sblob, (uint32_t)slen);
                 free(sblob);
-                emit_bstat(0, (int64_t)j->frame_id, &sb); /* digests -> planner (footer) */
+                if (!werr) emit_bstat(0, (int64_t)j->frame_id, &sb); /* digests -> planner (footer) */
             }
             bc_free(&sb);
             pack_release(resv);
@@ -1375,14 +1469,18 @@ static void *worker(void *arg) {
              * 128KiB): member bytes map to file ranges arithmetically -> copy_file_range
              * them nock->dest with ZERO userspace copies (no frame read, no decode); falls
              * back to pread/pwrite per run, then to the buffered path on any mismatch. */
-            uint8_t shd[13]; uint64_t fcs = 0; int stored = 0;
-            if (pread(nockfd, shd, 13, j->coff) == 13 &&
-                shd[0] == 0x28 && shd[1] == 0xB5 && shd[2] == 0x2F && shd[3] == 0xFD && shd[4] == 0xE0) {
+            uint8_t shd[13]; uint64_t fcs = 0; int stored = 0, raw = 0;
+            int got13 = pread(nockfd, shd, 13, j->coff) == 13;
+            int zmagic = shd[0] == 0x28 && shd[1] == 0xB5 && shd[2] == 0x2F && shd[3] == 0xFD;
+            if (got13 && !zmagic && j->clen > STORE_WIN) raw = 1;      /* a big STORE member: windowed
+                                                       * (small raw frames take the buffered path) */
+            if (got13 && zmagic && shd[4] == 0xE0) {
                 memcpy(&fcs, shd + 5, 8);
                 uint64_t nblk = fcs ? (fcs + 131071) / 131072 : 1;
                 if ((uint64_t)j->clen == 13 + nblk * 3 + fcs) stored = 1;
             }
-            if (stored) {
+            if (raw) fcs = (uint64_t)j->clen;
+            if (stored || raw) {
                 for (uint32_t i = 0; i < j->nmemb; i++) {
                     Member *m = &j->memb[i]; size_t pl = strlen(m->path);
                     if (g_destlen + pl + 1 >= sizeof full) { emit_err(m->path, -ENAMETOOLONG); continue; }
@@ -1398,7 +1496,14 @@ static void *worker(void *arg) {
                     if ((uint64_t)(m->in_off + m->size) > fcs) { emit_err(full, -EIO); close(fd); continue; }
                     int64_t tw2 = now_ns();
                     int64_t rem = m->size, mo = m->in_off; off_t dsto = m->out_off; int bad = 0;
-                    while (rem > 0 && !bad) {
+                    while (raw && rem > 0 && !bad) {     /* contiguous bytes: one window at a time */
+                        size_t n = rem < STORE_WIN ? (size_t)rem : STORE_WIN;
+                        if (ensure(&w->ob, &w->ocap, STORE_WIN)) { bad = 1; break; }
+                        ssize_t rr = pread(nockfd, w->ob, n, j->coff + mo);
+                        if (rr <= 0 || pwrite_all(fd, w->ob, (size_t)rr, dsto)) { bad = 1; break; }
+                        ST(rd_bytes, rr); rem -= rr; mo += rr; dsto += rr;
+                    }
+                    while (!raw && rem > 0 && !bad) {
                         int64_t blk = mo / 131072, inblk = mo % 131072;
                         int64_t n = rem < 131072 - inblk ? rem : 131072 - inblk;
                         off_t so = j->coff + 13 + blk * 131075 + 3 + inblk;
@@ -2336,7 +2441,8 @@ int main(int argc, char **argv) {
                     unsigned char hdr[crypto_secretstream_xchacha20poly1305_HEADERBYTES];
                     crypto_secretstream_xchacha20poly1305_init_push(&sk->st, hdr, g_key);
                     write_all(sk->fd, hdr, sizeof hdr); sk->enc = 1; } }
-            else { sk->fd = open(spec, O_RDWR | O_CREAT | (g_sink_direct ? O_DIRECT : 0), 0644);
+            else { sk->fd = open(spec, O_RDWR | O_CREAT | (g_sink_direct && kind != 2 ? O_DIRECT : 0), 0644);   /* 2 = STORE:
+                                                          * 512-aligned bodies cannot go O_DIRECT */
                    sk->is_sock = 0; sk->cursor = start; sk->flushed = start; }
             if ((int)sid + 1 > g_nsinks) g_nsinks = sid + 1; free(spec); }
         else if (type == 2) { char *path = readstr(&p); mkdir(path, 0777); g_destlen = strlen(path);
@@ -2371,8 +2477,10 @@ int main(int argc, char **argv) {
             j->block_id = RD(uint64_t, p); j->frame_id = RD(uint64_t, p); j->level = RD(uint32_t, p); j->sink_id = RD(uint32_t, p);
             if (blk_ref(j->block_id)) { fprintf(stderr, "bvm: COPY_BLOCK on freed/unknown block %llu\n", (unsigned long long)j->block_id); g_fatal = 1; free(j); }
             else jq_push(&g_jq, j); }
-        else if (type == 7) {
-            /* [level][sink][tar_compat][root] + ONE Arrow batch, MANY frames, TYPED members:
+        else if (type == 7 || type == 18) {
+            /* 18 = STORE_FILES: the same message, but no codec, and src_off holds the FRAME's
+             * offset in the sink (every row of a frame carries the same value).
+             * [level][sink][tar_compat][root] + ONE Arrow batch, MANY frames, TYPED members:
              * fid i64, type u8 (0 file / 5 dir / 2 symlink / 1 hardlink), mode i32, size i64,
              * mtime_ns i64, uid i32, gid i32, src_off i64 (range reads: pack file bytes
              * [src_off, src_off+size) — delta literal runs), path, link -> 22 buffers. Dirs+links are
@@ -2392,6 +2500,7 @@ int main(int argc, char **argv) {
                 while (e < n && fi[e] == fi[s]) e++;
                 Job *j = calloc(1, sizeof(Job)); j->kind = J_PACK_FILES;
                 j->frame_id = (uint64_t)fi[s]; j->level = level; j->sink_id = sink_id;
+                if (type == 18) { j->store = 1; j->coff = so[s]; }
                 j->tar_compat = tc; j->root = strdup(root);   /* NOTE: a frame may straddle two
                                                                * record batches -> two jobs with the
                                                                * same fid; planner cuts message
@@ -2400,7 +2509,7 @@ int main(int argc, char **argv) {
                 j->nmemb = (uint32_t)(e - s); j->memb = calloc(e - s, sizeof(Member));
                 for (int64_t k = s; k < e; k++) { Member *m = &j->memb[k - s];
                     m->mtype = ty[k]; m->mode = (uint32_t)md[k]; m->size = sz[k]; m->mtime = mt[k];
-                    m->uid = (uint32_t)ui[k]; m->gid = (uint32_t)gi[k]; m->out_off = so[k];   /* src_off */
+                    m->uid = (uint32_t)ui[k]; m->gid = (uint32_t)gi[k]; m->out_off = type == 18 ? 0 : so[k];   /* src_off */
                     m->path = strndup(pd + po[k], (size_t)(po[k+1] - po[k]));
                     m->link = lo[k+1] > lo[k] ? strndup(ld + lo[k], (size_t)(lo[k+1] - lo[k])) : NULL; }
                 jq_push(&g_jq, j);

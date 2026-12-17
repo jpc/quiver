@@ -274,6 +274,17 @@ def verify(nock, sample=None, workers=32):
     mu = threading.Lock()                                          # one fd per shard, all threads
     checked = [0]; mism = [0]; undig = [0]; bad = [0]; badpaths = []
 
+    ZMAGIC = b"\x28\xb5\x2f\xfd"                       # a frame without it is raw bytes (store)
+
+    def _hash_range(fd, off, n):
+        h = _b3.blake3()
+        while n > 0:
+            buf = os.pread(fd, min(n, 8 << 20), off)
+            if not buf:
+                return None
+            h.update(buf); off += len(buf); n -= len(buf)
+        return int.from_bytes(h.digest(length=8), "little", signed=True)
+
     def _structural(k):
         # STRUCTURAL PASS over EVERY frame, before any sampling: a zstd frame header
         # declares its content size; `want` (sum of member sizes) is a LOWER bound
@@ -282,7 +293,9 @@ def verify(nock, sample=None, workers=32):
         r = frames.row(k, named=True)
         want = int(sum(r["size"]))
         try:
-            got = zstd.frame_content_size(os.pread(fds[r["shard"]], 18, r["coff"]))
+            head = os.pread(fds[r["shard"]], 18, r["coff"])
+            got = (zstd.frame_content_size(head) if head[:4] == ZMAGIC else
+                   max(0, min(int(r["clen"]), os.fstat(fds[r["shard"]]).st_size - r["coff"])))
         except Exception:
             got = -1
         if got >= 0 and got < want:
@@ -291,9 +304,11 @@ def verify(nock, sample=None, workers=32):
 
     def _deep(k):
         r = frames.row(k, named=True)
-        comp = os.pread(fds[r["shard"]], r["clen"], r["coff"])
-        try:
-            body = zstd.ZstdDecompressor().decompress(comp)
+        fd = fds[r["shard"]]
+        raw = os.pread(fd, 4, r["coff"]) != ZMAGIC       # hash raw members in windows: one may be
+        try:                                             # far bigger than memory
+            comp = b"" if raw else os.pread(fd, r["clen"], r["coff"])
+            body = None if raw else zstd.ZstdDecompressor().decompress(comp)
         except Exception:
             with mu:
                 bad[0] += 1; badpaths.append(f"frame@{r['shard']}:{r['coff']}")
@@ -303,8 +318,9 @@ def verify(nock, sample=None, workers=32):
             if dg == -1:
                 u += 1; continue
             c += 1
-            h = int.from_bytes(_b3.blake3(body[io_:io_ + sz]).digest(length=8),
-                               "little", signed=True)   # == C blake3_i64 (BLAKE3 XOF[:8] LE)
+            h = (_hash_range(fd, r["coff"] + io_, sz) if raw else
+                 int.from_bytes(_b3.blake3(body[io_:io_ + sz]).digest(length=8),
+                                "little", signed=True))  # == C blake3_i64 (BLAKE3 XOF[:8] LE)
             if h != dg:
                 m += 1; mp.append(p_)
         with mu:
@@ -754,8 +770,8 @@ class _Bvm:
         self.p.stdin.write(struct.pack("<I", len(payload) + 1) + bytes([t]) + payload)
         self.p.stdin.flush()
 
-    def sink(self, sink_id, spec, kind=0, start=0):     # kind 0=file(spec=path), 1=tcp(host:port)
-        if kind:
+    def sink(self, sink_id, spec, kind=0, start=0):     # kind 0=file(spec=path), 1=tcp(host:port),
+        if kind == 1:                                   # 2=file written at planned offsets (store)
             self._sock_sinks.add(sink_id)
         self._send(1, struct.pack("<IBq", sink_id, kind, start) + _s(spec))
     def dest(self, path):           self._send(2, _s(path))
@@ -813,6 +829,11 @@ class _Bvm:
                     f"there, or give each piece a distinct name.")
         self._send(7, struct.pack("<IIB", level, sink_id, 1 if tar_compat else 0)
                    + _s(root) + _ipc_bytes(df))
+
+    def store_files_df(self, root, df, sink_id=0):
+        """STORE_FILES: PACK_SCHEMA rows as for pack_files_df, but no codec, and `src_off` is the
+        absolute sink offset of the row's FRAME (the same value on every row of a frame)."""
+        self._send(18, struct.pack("<IIB", 0, sink_id, 1) + _s(root) + _ipc_bytes(df))
 
     def copy_members_df(self, block, frame, level, df, sink_id=0, tar_compat=0):
         """ARROW copy-members: same columns as PACK_FILES minus fid (block+frame are scalars,
@@ -1054,6 +1075,282 @@ def _scan_to_stat(b, root, ign=None):
     return sc, dirs
 
 
+def _lstat_rows(root, paths, follow=True, workers=64):
+    """STAT rows (_SC_SCHEMA + is_dir) for `paths` (relative to root), in order, as one frame.
+    Raises FileNotFoundError naming what is missing. follow=False keeps symlinks as links."""
+    import stat as _st
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(p):
+        f = os.path.join(root, p)
+        try:
+            s = os.stat(f) if follow else os.lstat(f)
+            ln = os.readlink(f) if _st.S_ISLNK(s.st_mode) else ""
+        except OSError as e:
+            return p, e
+        if not (_st.S_ISREG(s.st_mode) or _st.S_ISDIR(s.st_mode) or ln):
+            return p, OSError("not a file, directory or symlink")
+        d = _st.S_ISDIR(s.st_mode)
+        return (p, s.st_size if _st.S_ISREG(s.st_mode) else 0, s.st_mode & 0o7777, s.st_mtime_ns,
+                s.st_uid, s.st_gid, 0, ln, d)
+    with ThreadPoolExecutor(workers) as ex:
+        rows = list(ex.map(one, paths, chunksize=64))
+    bad = [r_ for r_ in rows if len(r_) == 2]
+    if bad:
+        raise FileNotFoundError(f"{len(bad)} path(s) cannot be read: "
+                                + "; ".join(f"{p}: {getattr(e, 'strerror', None) or e}" for p, e in bad[:5])
+                                + ("; ..." if len(bad) > 5 else ""))
+    return pl.DataFrame(rows, schema={**_SC_SCHEMA, "is_dir": pl.Boolean}, orient="row")
+
+
+def _scan_many(bvm_exe, root, subdirs, nworkers=16):
+    """SCAN_FS of several directories under root in one session -> (files+links, dirs), paths
+    relative to root. .quiverignore is not applied: these directories were asked for by name."""
+    b = _Bvm(bvm_exe, nworkers)
+    for i, d in enumerate(subdirs):
+        b.scan_fs(i, os.path.join(root, d))
+    left, parts, dparts = len(subdirs), [], []
+    while left:
+        t, pld = b.read()
+        if t is None:
+            raise RuntimeError("bvm died during the scan")
+        if t == 1:
+            left -= 1; continue
+        if t != 0:
+            continue
+        sid, _blk, df = _stat_df(pld)
+        pre = subdirs[sid] + "/"
+        nm = df.select(path=pl.lit(pre) + pl.col("path"), size="size",
+                       mode=(pl.col("mode") & 0o7777).cast(pl.Int64), mtime_ns="mtime_ns",
+                       uid=pl.col("uid").cast(pl.Int64), gid=pl.col("gid").cast(pl.Int64),
+                       in_off="in_off",        # a hardlink's target is relative to ITS scan root
+                       link=pl.when((pl.col("in_off") == 1) & (pl.col("link") != ""))
+                       .then(pl.lit(pre) + pl.col("link")).otherwise(pl.col("link")), is_dir="is_dir")
+        parts.append(nm.filter(pl.col("is_dir") == 0).drop("is_dir"))
+        dparts.append(nm.filter(pl.col("is_dir") == 1).drop("is_dir"))
+    b.finish()                                          # an unreadable directory raises here
+    emp = pl.DataFrame(schema=_SC_SCHEMA)
+    return pl.concat([emp] + parts), pl.concat([emp] + dparts)
+
+
+def _dereference(bvm_exe, root, sc, dirs, nworkers=16):
+    """Replace symlinks by what they point to (tar -h): files become files, links to directories
+    become the directory's subtree, read through the link's own path."""
+    sym = (pl.col("link") != "") & (pl.col("in_off") != 1)
+    for _ in range(40):                                 # a subtree may hold more links
+        todo = sc.filter(sym)["path"].to_list()
+        if not todo:
+            return sc, dirs
+        sc = sc.filter(~sym)
+        st = _lstat_rows(root, todo, follow=True)       # a dangling link raises, as in tar -h
+        sub = st.filter("is_dir").drop("is_dir")
+        for p in sub["path"].to_list():
+            tgt = os.path.realpath(os.path.join(root, p))
+            here = os.path.realpath(os.path.dirname(os.path.join(root, p)))
+            if here == tgt or here.startswith(tgt.rstrip("/") + "/"):
+                raise ValueError(f"{p}: symlink loop (points to its own parent {tgt})")
+        s2, d2 = _scan_many(bvm_exe, root, sub["path"].to_list(), nworkers) if sub.height else (None, None)
+        sc = pl.concat([sc, st.filter(~pl.col("is_dir")).drop("is_dir")] + ([s2] if sub.height else []))
+        dirs = pl.concat([dirs, sub] + ([d2] if sub.height else []))
+    raise ValueError("symlinks nested more than 40 levels deep")
+
+
+def read_file_list(src, null=False):
+    """A --files-from list: newline- (or NUL-) separated paths, '-' = stdin, or a .parquet with
+    a `path` column."""
+    import sys
+    if src.endswith(".parquet"):
+        return pl.read_parquet(src, columns=["path"])["path"].to_list()
+    raw = sys.stdin.buffer.read() if src == "-" else open(src, "rb").read()
+    return [x for x in os.fsdecode(raw).split("\0" if null else "\n") if x]
+
+
+def select_tree(root, bvm_exe, files=None, dereference=False, nworkers=16):
+    """What a pack covers, as (files+links, dirs) frames: the whole tree, or just `files` (paths
+    under root; a directory means its whole subtree). Parent directories are added, duplicates
+    dropped, and sizes always re-read, so a stale list cannot describe a wrong archive."""
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        raise NotADirectoryError(f"{root}: not a directory")
+    if files is None:
+        b = _Bvm(bvm_exe, nworkers)
+        sc, dirs = _scan_to_stat(b, root, load_ignore(root))
+        b.finish()
+    else:
+        rel = []
+        for f in files:
+            p = os.path.normpath(os.path.relpath(f, root) if os.path.isabs(f) else f)
+            if p == ".." or p.startswith("../"):
+                raise ValueError(f"{f}: not under {root}")
+            rel.append(p)
+        rel = list(dict.fromkeys(rel))
+        if "." in rel:                                  # the root itself: everything
+            return select_tree(root, bvm_exe, None, dereference, nworkers)
+        st = _lstat_rows(root, rel, follow=dereference)
+        dirs = st.filter("is_dir").drop("is_dir")
+        sc = st.filter(~pl.col("is_dir")).drop("is_dir")
+        top, have = [], set()                           # skip directories inside listed ones
+        for d in sorted(dirs["path"].to_list(), key=lambda d: d.count("/")):
+            a = d
+            while a and a not in have:
+                a = os.path.dirname(a)
+            if not a:
+                top.append(d); have.add(d)
+        if top:
+            s2, d2 = _scan_many(bvm_exe, root, top, nworkers)
+            sc, dirs = pl.concat([s2, sc]), pl.concat([dirs, d2])
+        up = set()
+        for p in rel:
+            p = os.path.dirname(p)
+            while p and p not in up:
+                up.add(p); p = os.path.dirname(p)
+        if up:
+            dirs = pl.concat([dirs, _lstat_rows(root, sorted(up)).drop("is_dir")])
+    if dereference:
+        sc, dirs = _dereference(bvm_exe, root, sc, dirs, nworkers)
+    return (sc.unique(subset="path", keep="first", maintain_order=True),
+            dirs.unique(subset="path", keep="first").sort("path"))
+
+
+def _drop_stale(out, keep=1):
+    """Before `out` is replaced: a sidecar footer or extra shards left by an earlier, larger store
+    of the same name would be read as part of the new one."""
+    for p in store_files(out)[keep:] + [out + ".footer"]:
+        if os.path.exists(p):
+            os.remove(p)
+
+
+def pack_store(root, out, bvm_exe, nworkers=16, stat=None, predicate=None, max_bytes=None,
+               frame_bytes=1 << 20):
+    """fs tree -> STORE archive: a plain tar plus the usual footer, nothing compressed, so every
+    file is one contiguous byte range that can be mmapped or fetched with one range request.
+
+    All sizes are known after the scan, so the whole layout (shards, frame offsets, in_off) is a
+    cumsum computed here; bvm only copies, hashes, and writes where it is told (docs/STORE.md).
+    `max_bytes` caps every output file by cutting the layout into the standard sharded store
+    (out, out.1, ... + out.footer). `stat` = (files+links, dirs) from select_tree.
+
+    Written as OUT.partial and renamed when complete. Files that were unreadable or changed during
+    the copy are left out of the footer and returned in `failed`; the store then STAYS .partial,
+    because a plain `tar x` would still extract their slots. Returns a summary dict."""
+    import numpy as np
+    root = os.path.abspath(root)
+    sc, dirs = stat if stat is not None else select_tree(root, bvm_exe, nworkers=nworkers)
+    if predicate is not None:
+        sc = sc.filter(predicate.expr)
+    u8 = lambda v: pl.lit(v, pl.UInt8)
+    links = sc.filter(pl.col("link") != "")
+    files = sc.filter(pl.col("link") == "").sort("path")
+    typed = pl.concat([dirs.with_columns(type=u8(5)), files.with_columns(type=u8(0)),
+                       links.with_columns(type=pl.when(pl.col("in_off") == 1).then(u8(1)).otherwise(u8(2)))])
+    size = np.where(typed["type"].to_numpy() == 0, typed["size"].to_numpy(), 0)
+    hlen = _tar_hlens(typed["path"], typed["link"])
+    bounds, pre, fidx = _frame_bounds(hlen + ((size + 511) & ~511), frame_bytes)
+    ba = np.asarray(bounds, np.int64)
+    nf = len(ba) - 1
+    fstart, flen = pre[ba[:-1]], np.diff(pre[ba])
+    EOT = 1024                                           # tar end marker: two zero blocks
+    if max_bytes is not None:
+        if nf and int(flen.max()) + EOT > max_bytes:
+            k = int(flen.argmax()); row = typed.row(int(ba[k]), named=True)
+            raise ValueError(f"{row['path']}: {row['size']:,} bytes plus tar headers does not "
+                             f"fit in --max-bytes {max_bytes:,}")
+        cut, _p, shard = _frame_bounds(flen, max_bytes - EOT)
+    else:
+        cut, shard = [0, nf], np.zeros(nf, np.int64)
+    if not nf:
+        cut = [0, 0]
+    nshard = len(cut) - 1
+    if nshard > 1024:
+        raise ValueError(f"--max-bytes {max_bytes:,} would make {nshard:,} files (the limit is 1024)")
+    coff = fstart - fstart[np.asarray(cut[:-1])][shard] if nf else fstart
+    ends = [int(flen[a:b_].sum()) + EOT for a, b_ in zip(cut[:-1], cut[1:])]
+    nper = np.diff(ba)
+    in_off = pre[:-1] - np.repeat(fstart, nper) + hlen
+    plan = typed.with_columns(fid=pl.Series(fidx, dtype=pl.Int64), shard=pl.Series(np.repeat(shard, nper), dtype=pl.Int64),
+                              coff=pl.Series(np.repeat(coff, nper), dtype=pl.Int64),
+                              clen=pl.Series(np.repeat(flen, nper), dtype=pl.Int64),
+                              in_off=pl.Series(in_off, dtype=pl.Int64))
+    tmp = out + ".partial"
+    _drop_stale(tmp, 0)
+    paths = shard_paths(tmp, nshard)
+    for p, e in zip(paths, ends):
+        with open(p, "wb") as f:
+            f.truncate(e)                                # unwritten = zeros: padding, failed slots, EOT
+    b = _Bvm(bvm_exe, nworkers)
+    b.strict = False
+    for i, p in enumerate(paths):
+        b.sink(i, p, kind=2)
+    # biggest frames first, so no worker is left alone with a huge file at the end
+    wire = (plan.with_columns(_big=pl.when(pl.col("clen") > 4 << 20).then(-pl.col("clen")).otherwise(0))
+            .sort("_big", "fid", maintain_order=True)
+            .select("shard", fid="fid", type="type", mode=pl.col("mode").cast(pl.Int32),
+                    size=pl.when(pl.col("type") == 0).then("size").otherwise(0), mtime_ns="mtime_ns",
+                    uid=pl.col("uid").cast(pl.Int32), gid=pl.col("gid").cast(pl.Int32),
+                    src_off="coff", path="path", link="link"))
+    if wire.height:                                      # one message per run of one shard, cut on
+        f = wire["fid"].to_numpy(); sh = wire["shard"].to_numpy()      # frame bounds, <= ~1M rows
+        fb = np.flatnonzero(np.r_[True, f[1:] != f[:-1]])
+        i = 0
+        while i < fb.size:
+            s0 = int(fb[i]); k = i + 1
+            while k < fb.size and sh[fb[k]] == sh[s0] and fb[k] - s0 < 1 << 20:
+                k += 1
+            e0 = int(fb[k]) if k < fb.size else wire.height
+            b.store_files_df(root, wire.slice(s0, e0 - s0).drop("shard"), sink_id=int(sh[s0]))
+            i = k
+    locs = b.finish()
+    lost = [k for k in range(nf) if k not in locs]
+    if lost:                                             # a WRITE failed (disk full, quota): no archive
+        raise RuntimeError(f"pack: {len(lost)} of {nf} block(s) could not be written; "
+                           + "; ".join(f"{p}: {os.strerror(-e)}" for p, e in b.errors[:3])
+                           + f" (incomplete output left in {tmp})")
+    failed = {}
+    for p, e in b.errors:
+        p = p[len(root.rstrip('/')) + 1:] if p.startswith(root.rstrip("/") + "/") else p
+        failed.setdefault(p, "changed while packing" if -e == 116 else os.strerror(-e))
+    digs = [d.filter(pl.col("is_dir") == 0).select("path", "digest") for _s2, _b2, d in b.stats if d.height]
+    digs = (pl.concat(digs) if digs else pl.DataFrame(schema={"path": pl.Utf8, "digest": pl.Int64})
+            ).unique(subset="path", keep="last")
+    good = plan.filter(~pl.col("path").is_in(list(failed)))
+    if failed:                                           # a hardlink to a failed file goes with it
+        orphan = good.filter((pl.col("type") == 1) & pl.col("link").is_in(list(failed)))["path"].to_list()
+        failed.update((p, "hardlink to a failed file") for p in orphan)
+        good = good.filter(~pl.col("path").is_in(orphan))
+    code = pl.col("type").replace_strict({0: 0, 5: -1, 2: -2, 1: -3}, return_dtype=pl.Int64)
+    isf = pl.col("type") == 0
+    m1 = lambda c: pl.when(isf).then(c).otherwise(-1)
+    foot = (good.with_columns(frame=pl.when(isf).then("fid").otherwise(code), in_off=m1("in_off"),
+                              coff=m1("coff"), clen=m1("clen"),
+                              size=pl.when(pl.col("type") == 5).then(0).otherwise("size"),
+                              shard=pl.when(isf).then("shard").otherwise(0))
+            .join(digs, on="path", how="left", maintain_order="left")
+            .with_columns(digest=pl.when(isf).then(pl.col("digest")).otherwise(-1).fill_null(-1),
+                          chunks=pl.lit(None, pl.Binary)))
+    parts = [foot.filter(isf), foot.filter(~isf)]
+    parts = [p.select(STAT_COLS + ["chunks", "shard"]) for p in parts]
+    # the index goes inside a single file when it fits, else beside the shards
+    side = nshard > 1 or (max_bytes is not None
+                          and ends[0] + int(foot.estimated_size() * 1.1) + (1 << 16) > max_bytes)
+    fp = tmp + ".footer" if side else tmp
+    fd = os.open(fp, os.O_RDWR | os.O_CREAT, 0o644)
+    write_footer(fd, 0 if side else ends[0], parts, rows_per_batch=10_000)
+    os.close(fd)
+    for p in paths + ([fp] if side else []):
+        fd = os.open(p, os.O_RDWR); os.fsync(fd); os.close(fd)
+    if not failed:
+        if os.path.exists(out + ".wal"):                 # a zstd pack's journal: its offsets are gone
+            os.remove(out + ".wal")
+        _drop_stale(out, 0)
+        for p, q in zip(paths, shard_paths(out, nshard)):
+            os.replace(p, q)
+        if side:
+            os.replace(fp, out + ".footer")
+    return dict(packed=int((foot["type"] == 0).sum()), dirs=dirs.height, links=links.height,
+                bytes=int(foot.filter(isf)["size"].sum()), shards=nshard,
+                out=tmp if failed else out, failed=failed, perf=b.perf)
+
+
 def _frame_bounds(sizes, frame_bytes):
     """Greedy frame cut, exact via searchsorted over the byte cumsum — O(frames), not
     O(members). Returns (bounds, pre, fidx): frame row bounds, the cumsum itself
@@ -1072,7 +1369,7 @@ def _frame_bounds(sizes, frame_bytes):
 
 
 def pack_fs_c(root, out, wal_path, bvm_exe, nworkers=16, level=6, frame_bytes=1 << 20,
-              tar_compat=True, predicate=None):
+              tar_compat=True, predicate=None, stat=None):
     """INCREMENTAL fs pack in the corrected architecture: bvm (C) WALKS the tree and
     STREAMS STAT up; here (Py) we WAL-diff + frame the delta and stream COPY_FRAME
     plans down; bvm reads + compresses + streams DONE; we assemble the footer + WAL.
@@ -1090,9 +1387,11 @@ def pack_fs_c(root, out, wal_path, bvm_exe, nworkers=16, level=6, frame_bytes=1 
     pf = prior.filter(pl.col("frame") >= 0)
     cursor = int((pf["coff"] + pf["clen"]).max()) if pf.height else 0
     fid = int(pf["frame"].max()) + 1 if pf.height else 0
+    _drop_stale(out)                                     # `out` may have been a sharded store
     b = _Bvm(bvm_exe, nworkers)
     b.sink(0, out, start=cursor)
-    sc, dirs = _scan_to_stat(b, os.path.abspath(root), load_ignore(os.path.abspath(root)))
+    sc, dirs = stat if stat is not None else \
+        _scan_to_stat(b, os.path.abspath(root), load_ignore(os.path.abspath(root)))
     if predicate is not None:                            # same PLANNER filter as recompress;
         expr = getattr(predicate, "expr", None)          # vectorized when the filter carries its expr
         sc = sc.filter(expr) if expr is not None else \

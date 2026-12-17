@@ -69,6 +69,11 @@ class Archive:
 
     def member(self, i: int):
         r = self.idx.row(i, named=True)
+        with open(self.files[r["shard"]], "rb") as f:     # store archive: no frame to decode
+            f.seek(r["coff"])
+            if f.read(4) != b"\x28\xb5\x2f\xfd":
+                f.seek(r["coff"] + r["in_off"])
+                return f.read(r["size"]), r
         raw = self._frame(r["shard"], r["coff"], r["clen"])
         return raw[r["in_off"]: r["in_off"] + r["size"]], r
 
